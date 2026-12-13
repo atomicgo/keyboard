@@ -4,6 +4,11 @@ It can also be used to simulate (mock) keypresses for CI testing, or to read key
 
 The terminal is switched to raw mode while Listen runs and is always restored afterwards,
 even if the callback returns an error or panics. Ctrl+C is delivered to the callback as keys.CtrlC.
+ListenContext and ListenReaderContext stop listening when their context is done.
+
+Escape sequences are decoded even when they arrive split across several reads. Terminal
+answers on the input, such as cursor position reports and OSC color replies, are dropped.
+Text pasted while bracketed paste mode is on arrives with keys.Key.Paste set.
 
 Works nicely with https://atomicgo.dev/cursor
 
@@ -62,9 +67,25 @@ Works nicely with https://atomicgo.dev/cursor
 		return false, nil                // Return false to continue listening
 	})
 
+## Stop Listening After a Timeout
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err := keyboard.ListenContext(ctx, func(key keys.Key) (stop bool, err error) {
+		if key.Paste {
+			return false, nil // Ignore pasted text
+		}
+
+		return key.String() == "y", nil
+	})
+	if errors.Is(err, context.DeadlineExceeded) {
+		fmt.Println("\rNo answer")
+	}
+
 ## Read Key Presses From an io.Reader
 
-	// Every rune and escape sequence is delivered as its own key. "\r" and "\n" are delivered as keys.Enter.
+	// Every rune and escape sequence is delivered as its own key. "\r", "\n" and "\r\n" are each one keys.Enter.
 	err := keyboard.ListenReader(strings.NewReader("y\r"), func(key keys.Key) (stop bool, err error) {
 		fmt.Println(key) // Prints "y", then "enter"
 		return key.Code == keys.Enter, nil

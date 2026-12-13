@@ -68,7 +68,18 @@
 Package keyboard can be used to read key presses from the keyboard, while in a
 terminal application. It's crossplatform and keypresses can be combined to check
 for ctrl+c, alt+4, ctrl-shift, alt+ctrl+right, etc. It can also be used to
-simulate (mock) keypresses for CI testing.
+simulate (mock) keypresses for CI testing, or to read keypresses from any
+`io.Reader`.
+
+The terminal is switched to raw mode while `Listen` runs and is always restored
+afterwards, even if the callback returns an error or panics. Ctrl+C is delivered
+to the callback as `keys.CtrlC`. `ListenContext` and `ListenReaderContext` stop
+listening when their context is done.
+
+Escape sequences are decoded even when they arrive split across several reads.
+Terminal answers on the input, such as cursor position reports and OSC color
+replies, are dropped. Text pasted while bracketed paste mode is on arrives with
+`keys.Key.Paste` set.
 
 Works nicely with https://atomicgo.dev/cursor
 
@@ -118,7 +129,7 @@ go func() {
   keyboard.SimulateKeyPress(keys.Enter)          // Simulate key press for Enter
   keyboard.SimulateKeyPress(keys.CtrlShiftRight) // Simulate key press for Ctrl+Shift+Right
   keyboard.SimulateKeyPress('x')                 // Simulate key press for a single rune
-      keyboard.SimulateKeyPress('x', keys.Down, 'a') // Simulate key presses for multiple inputs
+  keyboard.SimulateKeyPress('x', keys.Down, 'a') // Simulate key presses for multiple inputs
 
   keyboard.SimulateKeyPress(keys.Escape) // Simulate key press for Escape, which quits the program
 }()
@@ -133,47 +144,85 @@ keyboard.Listen(func(key keys.Key) (stop bool, err error) {
 })
 ```
 
+## Stop Listening After a Timeout
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+defer cancel()
+
+err := keyboard.ListenContext(ctx, func(key keys.Key) (stop bool, err error) {
+  if key.Paste {
+    return false, nil // Ignore pasted text
+  }
+
+  return key.String() == "y", nil
+})
+if errors.Is(err, context.DeadlineExceeded) {
+  fmt.Println("\rNo answer")
+}
+```
+
+## Read Key Presses From an io.Reader
+
+```go
+// Every rune and escape sequence is delivered as its own key. "\r", "\n" and "\r\n" are each one keys.Enter.
+err := keyboard.ListenReader(strings.NewReader("y\r"), func(key keys.Key) (stop bool, err error) {
+  fmt.Println(key) // Prints "y", then "enter"
+  return key.Code == keys.Enter, nil
+})
+```
+
 ## Usage
+
+```go
+var ErrAlreadyListening = errors.New("keyboard: a listener is already running")
+```
+ErrAlreadyListening is returned by Listen when another Listen call is still
+running.
 
 #### func  Listen
 
 ```go
 func Listen(onKeyPress func(key keys.Key) (stop bool, err error)) error
 ```
-Listen calls a callback function when a key is pressed.
+Listen calls a callback function when a key is pressed. It is ListenContext
+with a context that is never done.
 
-Simple example:
+#### func  ListenContext
 
 ```go
-keyboard.Listen(func(key keys.Key) (stop bool, err error) {
-  if key.Code == keys.CtrlC {
-    return true, nil // Stop listener by returning true on Ctrl+C
-  }
+func ListenContext(ctx context.Context, onKeyPress func(key keys.Key) (stop bool, err error)) error
+```
+ListenContext calls onKeyPress for every key pressed in the terminal until
+onKeyPress stops it or returns an error, or ctx is done. The terminal is in raw
+mode while it runs and is restored before it returns. Raw mode also turns off
+output processing on Unix: write `"\r\n"` instead of `"\n"` to start a new line
+while it runs.
 
-  fmt.Println("\r" + key.String()) // Print every key press
-  return false, nil // Return false to continue listening
-})
-``` 
+#### func  ListenReader
+
+```go
+func ListenReader(r io.Reader, onKeyPress func(key keys.Key) (stop bool, err error)) error
+```
+ListenReader calls a callback function for every key press read from r. It is
+ListenReaderContext with a context that is never done.
+
+#### func  ListenReaderContext
+
+```go
+func ListenReaderContext(ctx context.Context, r io.Reader, onKeyPress func(key keys.Key) (stop bool, err error)) error
+```
+ListenReaderContext calls onKeyPress for every key press read from r until
+onKeyPress stops it or returns an error, ctx is done, or r is exhausted. It does
+not touch the terminal and ignores simulated key presses.
 
 #### func  SimulateKeyPress
 
 ```go
-func SimulateKeyPress(input ...interface{}) error
+func SimulateKeyPress(input ...any) error
 ```
-SimulateKeyPress simulate a key press. It can be used to mock user input and
-test your application.
-
-Example:
-
-```go
-go func() {
-  keyboard.SimulateKeyPress("Hello")             // Simulate key press for every letter in string
-  keyboard.SimulateKeyPress(keys.Enter)          // Simulate key press for Enter
-  keyboard.SimulateKeyPress(keys.CtrlShiftRight) // Simulate key press for Ctrl+Shift+Right
-  keyboard.SimulateKeyPress('x')                 // Simulate key press for a single rune
-  keyboard.SimulateKeyPress('x', keys.Down, 'a') // Simulate key presses for multiple inputs
-}()
-```
+SimulateKeyPress simulates key presses for a running Listen call. It accepts
+runes, strings (one key press per rune), `keys.KeyCode` and `keys.Key` values.
 
 ---
 
