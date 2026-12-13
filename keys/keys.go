@@ -8,6 +8,23 @@ type Key struct {
 	Code       KeyCode
 	Runes      []rune // Runes that the key produced. Most key pressed produce one single rune.
 	AltPressed bool   // True when alt is pressed while the key is typed.
+
+	// Paste is true when the key holds text that the terminal delivered as a
+	// bracketed paste. It lets a program tell typed input from pasted input,
+	// for example to ignore a pasted "y" in a yes/no question.
+	//
+	// A paste arrives as one key. Its Code is RuneKey, and its Runes are the
+	// whole text as it was pasted, including control characters such as '\r'
+	// or '\n' for a line break and '\t' for a tab. A pasted line break is
+	// therefore never delivered as Enter, and no pasted character arrives as
+	// the control key it stands for. A paste of more than one mebibyte arrives
+	// as several such keys.
+	//
+	// Terminals only mark pastes after the program turns on bracketed paste
+	// mode by writing "\x1b[?2004h"; "\x1b[?2004l" turns it off. Without it,
+	// pasted text arrives like typed text, with Paste unset and its line
+	// breaks as Enter.
+	Paste bool
 }
 
 // String returns a string representation of the key.
@@ -51,6 +68,8 @@ func (k Key) String() (str string) {
 //	}
 type KeyCode int
 
+// String returns the name of the key code, such as "enter" or "ctrl+c", or an
+// empty string for an unknown code.
 func (k KeyCode) String() (str string) {
 	if s, ok := keyNames[k]; ok {
 		return s
@@ -151,6 +170,10 @@ const (
 	F18
 	F19
 	F20
+	Insert
+	CtrlDelete
+	CtrlHome
+	CtrlEnd
 )
 
 var keyNames = map[KeyCode]string{
@@ -234,4 +257,8 @@ var keyNames = map[KeyCode]string{
 	F18:            "f18",
 	F19:            "f19",
 	F20:            "f20",
+	Insert:         "insert",
+	CtrlDelete:     "ctrl+delete",
+	CtrlHome:       "ctrl+home",
+	CtrlEnd:        "ctrl+end",
 }
