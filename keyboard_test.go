@@ -39,6 +39,7 @@ type fakeTerminal struct {
 
 	mu     sync.Mutex
 	closed int
+	reads  int
 }
 
 func newFakeTerminal(input ...string) *fakeTerminal {
@@ -62,6 +63,13 @@ func (ft *fakeTerminal) closeCount() int {
 	return ft.closed
 }
 
+func (ft *fakeTerminal) readCount() int {
+	ft.mu.Lock()
+	defer ft.mu.Unlock()
+
+	return ft.reads
+}
+
 // fakeSession is a fakeTerminal between open and Close.
 type fakeSession struct {
 	cancelOnce
@@ -71,6 +79,10 @@ type fakeSession struct {
 }
 
 func (fs *fakeSession) Read(p []byte) (int, error) {
+	fs.ft.mu.Lock()
+	fs.ft.reads++
+	fs.ft.mu.Unlock()
+
 	select {
 	case in := <-fs.ft.input:
 		return copy(p, in), nil
@@ -509,18 +521,64 @@ func TestListenContextAlreadyDone(t *testing.T) {
 }
 
 func TestListenReturnsTerminalReadError(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ft := newFakeTerminal()
-		ft.readErr = io.ErrUnexpectedEOF
-		useTerminal(t, ft)
+	// A terminal that is gone fails every read at once. The listener must end
+	// with the error of the first one instead of reading again and again.
+	for _, readErr := range []error{io.ErrUnexpectedEOF, io.EOF, os.ErrClosed} {
+		t.Run(readErr.Error(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ft := newFakeTerminal()
+				ft.readErr = readErr
+				useTerminal(t, ft)
 
-		err := Listen(collect(new([]keys.Key), keys.Enter))
-		if !errors.Is(err, io.ErrUnexpectedEOF) {
-			t.Errorf("Listen() = %v; want %v", err, io.ErrUnexpectedEOF)
+				calls := 0
+
+				err := Listen(func(keys.Key) (bool, error) {
+					calls++
+
+					return false, nil
+				})
+				if !errors.Is(err, readErr) {
+					t.Errorf("Listen() = %v; want %v", err, readErr)
+				}
+
+				if calls != 0 {
+					t.Errorf("Listen() called the callback %d times for a failed read; want 0", calls)
+				}
+
+				if got := ft.readCount(); got != 1 {
+					t.Errorf("Listen() read %d times; want 1", got)
+				}
+
+				if got := ft.closeCount(); got != 1 {
+					t.Errorf("terminal restored %d times; want 1", got)
+				}
+
+				// The next listener fails the same way and does not spin either.
+				if err := Listen(collect(new([]keys.Key), keys.Enter)); !errors.Is(err, readErr) {
+					t.Errorf("second Listen() = %v; want %v", err, readErr)
+				}
+
+				if got := ft.readCount(); got != 2 {
+					t.Errorf("two listeners read %d times; want 2", got)
+				}
+			})
+		})
+	}
+}
+
+func TestListenStopsWhileReadBlocks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// The read that the listener interrupts when it stops is no error.
+		ft := newFakeTerminal()
+		useTerminal(t, ft)
+		simulate(t, keys.Enter)
+
+		if err := Listen(collect(new([]keys.Key), keys.Enter)); err != nil {
+			t.Errorf("Listen() = %v; want nil", err)
 		}
 
-		if got := ft.closeCount(); got != 1 {
-			t.Errorf("terminal restored %d times; want 1", got)
+		if got := ft.readCount(); got != 1 {
+			t.Errorf("Listen() read %d times; want 1", got)
 		}
 	})
 }
@@ -676,10 +734,39 @@ func TestListenReaderErrors(t *testing.T) {
 		t.Errorf("ListenReader() = %v; want %v", err, wantErr)
 	}
 
+	// A failed read and the end of the input end the listener at once, and the
+	// callback is not called for them.
 	readErr := errors.New("read failed")
 
-	err = ListenReader(iotest.ErrReader(readErr), collect(new([]keys.Key), keys.Enter))
-	if !errors.Is(err, readErr) {
-		t.Errorf("ListenReader() = %v; want %v", err, readErr)
+	for name, tt := range map[string]struct {
+		input io.Reader
+		want  error
+	}{
+		"read error": {iotest.ErrReader(readErr), readErr},
+		"empty":      {strings.NewReader(""), io.EOF},
+	} {
+		reads := &countingReader{r: tt.input}
+		calls := 0
+
+		err = ListenReader(reads, func(keys.Key) (bool, error) {
+			calls++
+
+			return false, nil
+		})
+		if !errors.Is(err, tt.want) || calls != 0 || reads.n != 1 {
+			t.Errorf("ListenReader(%s) = %v after %d reads and %d callback calls; want %v, 1 and 0", name, err, reads.n, calls, tt.want)
+		}
 	}
+}
+
+// countingReader counts the Read calls of r.
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	c.n++
+
+	return c.r.Read(p)
 }

@@ -5,9 +5,12 @@ package keyboard
 import (
 	"context"
 	"errors"
+	"io"
+	"os/signal"
 	"reflect"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"atomicgo.dev/keyboard/keys"
 	"golang.org/x/sys/unix"
@@ -229,4 +232,103 @@ func TestListenContextPseudoTerminal(t *testing.T) {
 	}
 
 	checkRestored(t, "ListenContext()", before, tty)
+}
+
+func TestListenReturnsErrorOfHungUpTerminal(t *testing.T) {
+	// A program that ignores SIGHUP outlives its terminal. Every read of the
+	// terminal then fails at once.
+	signal.Ignore(unix.SIGHUP)
+	defer signal.Reset(unix.SIGHUP)
+
+	controller, tty := openPTY(t)
+
+	var tracked *countingTerminal
+
+	openTerminal = func() (terminal, error) {
+		ut, err := newUnixTerminal(tty, false)
+		if err != nil {
+			return nil, err
+		}
+
+		tracked = &countingTerminal{terminal: ut}
+
+		return tracked, nil
+	}
+
+	t.Cleanup(func() { openTerminal = noTerminal })
+
+	calls := 0
+	errs := make(chan error, 1)
+
+	go func() {
+		errs <- Listen(func(keys.Key) (bool, error) {
+			calls++
+
+			return false, nil
+		})
+	}()
+
+	// Hang up, whether the listener already waits for input or not.
+	if err := unix.Close(controller); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case err := <-errs:
+		// Linux fails the read with EIO, and the BSDs report the end of the input.
+		if !errors.Is(err, unix.EIO) && !errors.Is(err, io.EOF) {
+			t.Errorf("Listen() on a hung up terminal = %v; want %v or %v", err, unix.EIO, io.EOF)
+		}
+
+	case <-time.After(5 * time.Second):
+		t.Fatal("Listen() on a hung up terminal did not return")
+	}
+
+	if calls != 0 {
+		t.Errorf("Listen() called the callback %d times without input; want 0", calls)
+	}
+
+	if tracked != nil && tracked.reads.Load() > 1 {
+		t.Errorf("Listen() read the hung up terminal %d times; want 1 at most", tracked.reads.Load())
+	}
+
+	// The next listener fails as well, when it opens the terminal or when it
+	// reads from it.
+	if err := Listen(collect(new([]keys.Key), keys.Enter)); err == nil {
+		t.Error("Listen() on a terminal that is gone = nil; want an error")
+	}
+}
+
+// countingTerminal counts the Read calls of a terminal.
+type countingTerminal struct {
+	terminal
+
+	reads atomic.Int32
+}
+
+func (ct *countingTerminal) Read(p []byte) (int, error) {
+	ct.reads.Add(1)
+
+	return ct.terminal.Read(p)
+}
+
+func TestListenStopsWhileTerminalReadBlocks(t *testing.T) {
+	_, tty := openPTY(t)
+	before := termios(t, tty)
+
+	openTerminal = func() (terminal, error) {
+		return newUnixTerminal(tty, false)
+	}
+
+	t.Cleanup(func() { openTerminal = noTerminal })
+
+	// No input arrives, so the read still blocks when the simulated key press
+	// stops the listener. Interrupting it is a normal end.
+	simulate(t, keys.Enter)
+
+	if err := Listen(collect(new([]keys.Key), keys.Enter)); err != nil {
+		t.Errorf("Listen() = %v; want nil", err)
+	}
+
+	checkRestored(t, "Listen()", before, tty)
 }

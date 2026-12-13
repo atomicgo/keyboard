@@ -120,6 +120,7 @@ func TestParse(t *testing.T) {
 		{"multi-byte runes", "äß😀", []keys.Key{rk("ä"), rk("ß"), rk("😀")}},
 		{"control keys", "\r\t\x03\x7f", []keys.Key{{Code: keys.Enter}, {Code: keys.Tab}, {Code: keys.CtrlC}, {Code: keys.Backspace}}},
 		{"space", " ", []keys.Key{space}},
+		{"delete as st sends it", "a\x1b[Pb", []keys.Key{rk("a"), {Code: keys.Delete}, rk("b")}},
 		{"lone escape at the end", "\x1b", []keys.Key{{Code: keys.Escape}}},
 		{"alt+rune", "\x1bx", []keys.Key{alt(rk("x"))}},
 		{"alt+multi-byte rune", "\x1bä", []keys.Key{alt(rk("ä"))}},
