@@ -477,6 +477,13 @@ func TestListenContextTimeout(t *testing.T) {
 		if got := ft.closeCount(); got != 1 {
 			t.Errorf("terminal restored %d times; want 1", got)
 		}
+
+		// The read that the timeout canceled is no error for the next listener.
+		ft.input <- "\r"
+
+		if err := Listen(collect(new([]keys.Key), keys.Enter)); err != nil {
+			t.Errorf("Listen() after a canceled listener = %v; want nil", err)
+		}
 	})
 }
 

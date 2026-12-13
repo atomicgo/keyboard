@@ -113,6 +113,48 @@ func TestUnixTerminal(t *testing.T) {
 	}
 }
 
+func TestUnixTerminalCancelLeavesInput(t *testing.T) {
+	controller, tty := openPTY(t)
+
+	ut, err := newUnixTerminal(tty, false)
+	if err != nil {
+		t.Fatalf("newUnixTerminal() = %v; want nil", err)
+	}
+
+	// A key press that waits in the terminal when the read is canceled is not
+	// read: it stays there for the next terminal.
+	_, err = unix.Write(controller, []byte("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ut.Cancel()
+
+	buf := make([]byte, 16)
+
+	n, err := ut.Read(buf)
+	if !errors.Is(err, errCanceled) || n != 0 {
+		t.Fatalf("Read() after Cancel = %q, %v; want no input, %v", buf[:n], err, errCanceled)
+	}
+
+	err = ut.Close()
+	if err != nil {
+		t.Fatalf("Close() = %v; want nil", err)
+	}
+
+	next, err := newUnixTerminal(tty, false)
+	if err != nil {
+		t.Fatalf("newUnixTerminal() = %v; want nil", err)
+	}
+
+	defer next.Close()
+
+	n, err = next.Read(buf)
+	if err != nil || string(buf[:n]) != "a" {
+		t.Errorf("Read() of the next terminal = %q, %v; want %q, nil", buf[:n], err, "a")
+	}
+}
+
 // trackedTerminal counts the Read calls that have not returned yet.
 type trackedTerminal struct {
 	terminal

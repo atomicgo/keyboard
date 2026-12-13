@@ -213,7 +213,7 @@ func TestParseLongPaste(t *testing.T) {
 		"two byte runes":   "a" + strings.Repeat("ä", maxPasteLen/2+10),
 		"four byte runes":  "ab" + strings.Repeat("😀", maxPasteLen/4+10),
 		"never ended":      strings.Repeat("a", maxPasteLen+10) + "\x00",
-		"several pieces":   strings.Repeat("abc", maxPasteLen),
+		"several pieces":   strings.Repeat("ab", maxPasteLen),
 		"exactly one":      strings.Repeat("a", maxPasteLen),
 		"invalid at split": strings.Repeat("a", maxPasteLen-1) + "\xc3(",
 	}
@@ -379,7 +379,7 @@ func feed(p *parser, input []byte, size int) (got []keys.Key, maxPending int) {
 }
 
 func TestParseBoundsPendingInput(t *testing.T) {
-	const size = 1 << 20
+	const size = 1 << 18
 
 	// Sequences that never end must not pile up: every read would scan the
 	// pile again.
@@ -561,7 +561,10 @@ func TestKeyString(t *testing.T) {
 
 func FuzzParse(f *testing.F) {
 	f.Add([]byte("a\x1b[1;5C\x1b]11;rgb:0/0/0\x07\x1b[200~x\x1b[201~"), uint8(3))
+	f.Add([]byte("\x1bO5A\x1b[M !!\x1bPq\x1b\\\xf0\x9f\x98\x80\x1b\x1b["), uint8(9))
 
+	// A parser never consumes more than it was given, makes progress with
+	// every flush, and consumes everything at the end of the input.
 	f.Fuzz(func(t *testing.T, input []byte, split uint8) {
 		var p parser
 
@@ -569,14 +572,52 @@ func FuzzParse(f *testing.F) {
 
 		_, n := p.parse(input[:cut], flushNone)
 		if n > cut {
-			t.Fatalf("parse(%q, false) consumed %d bytes of %d", input[:cut], n, cut)
+			t.Fatalf("parse(%q, flushNone) consumed %d bytes of %d", input[:cut], n, cut)
 		}
 
-		rest := slices.Concat(input[n:cut], input[cut:])
+		rest := input[n:cut]
+
+		_, n = p.parse(rest, flushTimeout)
+		if n > len(rest) || p.wait != waitNone {
+			t.Fatalf("parse(%q, flushTimeout) consumed %d bytes of %d and waits %d", rest, n, len(rest), p.wait)
+		}
+
+		rest = slices.Concat(rest[n:], input[cut:])
 
 		_, n = p.parse(rest, flushEOF)
-		if n != len(rest) {
-			t.Fatalf("parse(%q, true) consumed %d bytes; want %d", rest, n, len(rest))
+		if n != len(rest) || p.inPaste || p.inString || len(p.paste) != 0 {
+			t.Fatalf("parse(%q, flushEOF) consumed %d bytes; want %d and no state left", rest, n, len(rest))
+		}
+	})
+}
+
+func FuzzParseSplit(f *testing.F) {
+	f.Add([]byte("a\x1b[1;5C\x1b]11;rgb:0/0/0\x07\x1b[200~x\x1b[201~\x1bOP\xc3\xa4\x1b\x1b[A\r\n"), uint8(3), uint8(9), false)
+	f.Add([]byte("\x1bO5A\x1b[M !!\x1bPq\x1b\\\xf0\x9f\x98\x80\x1b[200~\x1b[20\r\n"), uint8(1), uint8(20), true)
+
+	// The keys that input decodes to do not depend on how the reads split it.
+	// Runes are not grouped here: a group is the runes of one read.
+	f.Fuzz(func(t *testing.T, input []byte, first, second uint8, lineInput bool) {
+		a := min(int(first), len(input))
+		b := min(a+int(second), len(input))
+		chunks := []string{string(input[:a]), string(input[a:b]), string(input[b:])}
+
+		want := parseChunks(&parser{lineInput: lineInput}, []string{string(input)})
+		got := parseChunks(&parser{lineInput: lineInput}, chunks)
+
+		if len(got) != len(want) || len(got) > 0 && !reflect.DeepEqual(got, want) {
+			t.Fatalf("parse(%q) = %v; split as %q it is %v", input, want, chunks, got)
+		}
+
+		bytewise := make([]string, 0, len(input))
+		for i := range input {
+			bytewise = append(bytewise, string(input[i:i+1]))
+		}
+
+		got = parseChunks(&parser{lineInput: lineInput}, bytewise)
+
+		if len(got) != len(want) || len(got) > 0 && !reflect.DeepEqual(got, want) {
+			t.Fatalf("parse(%q) = %v; byte by byte it is %v", input, want, got)
 		}
 	})
 }

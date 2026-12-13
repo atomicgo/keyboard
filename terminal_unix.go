@@ -111,10 +111,8 @@ func makeRaw(fd int) (*term.State, error) {
 
 func (t *unixTerminal) Read(p []byte) (int, error) {
 	for {
-		if t.canceled.Load() {
-			return 0, errCanceled
-		}
-
+		// The byte that Cancel writes stays in the wake-up pipe, so every wait
+		// after it reports the pipe, also when the terminal has input.
 		ready, err := waitReadable(t.fd, t.wakeFD)
 		if errors.Is(err, unix.EINTR) {
 			continue
