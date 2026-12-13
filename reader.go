@@ -14,22 +14,23 @@ import (
 // Reader reads key presses from an io.Reader for any number of listeners, one
 // after another. It keeps everything a listener leaves behind for the next one:
 // key presses that were read after the key that stopped the listener, the first
-// bytes of an escape sequence or of a rune whose rest has not arrived yet, and
-// whether a "\r" still waits for its "\n".
+// bytes of an escape sequence or of a rune whose rest has not arrived yet, a
+// paste that has not ended, and whether a "\r" still waits for its "\n".
 //
 // Use a Reader to answer several prompts from one input, such as a script in a
 // test or a pipe. ListenReader is enough for a single listener.
 //
-// A Reader reads from its input only while a listener waits for a key press.
-// Each read runs on its own goroutine. If a listener returns while its read
-// still blocks, because its context is done, the read stays in flight, and its
-// result goes to the next listener. A Reader cannot interrupt the read, so its
-// goroutine returns when the read does: when input arrives or when the input is
-// closed. A Reader that no read is blocked on holds no goroutine and needs no
-// cleanup.
+// A Reader reads from its input only while a listener waits for a key press,
+// and it holds no goroutine between two reads. Each read runs on a goroutine of
+// its own. If a listener returns while its read still blocks, because its
+// context is done, the read stays in flight, and its result goes to the next
+// listener. A Reader cannot interrupt a read: the goroutine returns when the
+// read does, which is when input arrives or when the owner of the input closes
+// it. A Reader needs no cleanup of its own.
 //
-// The methods of a Reader must not be called concurrently, and nothing else
-// should read from the input of a Reader that is still in use.
+// Only one listener can run at a time. Nothing else should read from the input
+// of a Reader that is still in use, because the Reader may hold input that it
+// has read ahead.
 type Reader struct {
 	src io.Reader
 	// terminal is set for the Reader behind Listen and ListenContext, which
