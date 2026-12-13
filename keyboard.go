@@ -56,27 +56,8 @@ type terminal interface {
 	Close() error
 }
 
-// Listen calls a callback function when a key is pressed.
-//
-// The terminal is switched to raw mode while Listen runs, so Ctrl+C is
-// delivered to the callback as keys.CtrlC instead of interrupting the program.
-// Raw mode also turns off output processing on Unix: write "\r\n" instead of
-// "\n" to start a new line while Listen runs. The previous terminal mode is
-// always restored before Listen returns, including when the callback returns an
-// error or panics.
-//
-// Terminal answers that arrive on the input, such as cursor position reports,
-// device attributes and OSC replies, are dropped instead of being delivered as
-// key presses. Text pasted while bracketed paste mode is on is delivered with
-// keys.Key.Paste set. An Escape key press is delivered after a short delay that
-// tells it apart from the start of an escape sequence.
-//
-// Key presses sent with SimulateKeyPress are delivered as well. If stdin is not a
-// terminal, only simulated key presses are delivered.
-//
-// Listen can be called any number of times, one after another. It returns
-// ErrAlreadyListening if it is called while another Listen call is still running,
-// for example from inside the callback.
+// Listen calls a callback function when a key is pressed. It is ListenContext
+// with a context that is never done.
 //
 // Simple example:
 //
@@ -88,7 +69,39 @@ type terminal interface {
 //		fmt.Println("\r" + key.String()) // Print every key press
 //		return false, nil // Return false to continue listening
 //	})
-func Listen(onKeyPress func(key keys.Key) (stop bool, err error)) (err error) {
+func Listen(onKeyPress func(key keys.Key) (stop bool, err error)) error {
+	return ListenContext(context.Background(), onKeyPress)
+}
+
+// ListenContext calls onKeyPress for every key pressed in the terminal until
+// onKeyPress stops it or returns an error, or ctx is done.
+//
+// The terminal is switched to raw mode while ListenContext runs, so Ctrl+C is
+// delivered to the callback as keys.CtrlC instead of interrupting the program.
+// Raw mode also turns off output processing on Unix: write "\r\n" instead of
+// "\n" to start a new line while ListenContext runs. The previous terminal mode
+// is always restored before ListenContext returns, including when ctx is done,
+// the callback returns an error, or it panics.
+//
+// Terminal answers that arrive on the input, such as cursor position reports,
+// device attributes and OSC replies, are dropped instead of being delivered as
+// key presses. Text pasted while bracketed paste mode is on is delivered with
+// keys.Key.Paste set. An Escape key press is delivered after a short delay that
+// tells it apart from the start of an escape sequence.
+//
+// Key presses sent with SimulateKeyPress are delivered as well. If stdin is not a
+// terminal, only simulated key presses are delivered.
+//
+// ListenContext returns nil when the callback stops it, the callback's error if
+// it returns one, ctx.Err() when ctx is done, and an error if reading from the
+// terminal fails. It can be called any number of times, one after another. It
+// returns ErrAlreadyListening if it is called while another call of Listen or
+// ListenContext is still running, for example from inside the callback.
+func ListenContext(ctx context.Context, onKeyPress func(key keys.Key) (stop bool, err error)) (err error) {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+
 	if !listening.CompareAndSwap(false, true) {
 		return ErrAlreadyListening
 	}
@@ -128,21 +141,11 @@ func Listen(onKeyPress func(key keys.Key) (stop bool, err error)) (err error) {
 		return openErr
 	}
 
-	return l.run(context.Background(), onKeyPress)
+	return l.run(ctx, onKeyPress)
 }
 
-// ListenReader calls a callback function for every key press read from r.
-//
-// Unlike Listen, it does not touch the terminal and ignores simulated key presses.
-// It is meant for tests and for input that is not an interactive terminal, such as
-// a pipe. Input is parsed like terminal input, except that every rune is
-// delivered as a separate key, and "\r", "\n" and "\r\n" are each delivered as
-// one keys.Enter.
-//
-// ListenReader returns nil when the callback stops it, the callback's error if it
-// returns one, io.EOF if r is exhausted first, and an error if reading from r fails.
-//
-// r is read on a separate goroutine, and only while ListenReader waits for input.
+// ListenReader calls a callback function for every key press read from r. It
+// is ListenReaderContext with a context that is never done.
 //
 // Example:
 //
@@ -151,6 +154,31 @@ func Listen(onKeyPress func(key keys.Key) (stop bool, err error)) (err error) {
 //		return key.Code == keys.Enter, nil
 //	})
 func ListenReader(r io.Reader, onKeyPress func(key keys.Key) (stop bool, err error)) error {
+	return ListenReaderContext(context.Background(), r, onKeyPress)
+}
+
+// ListenReaderContext calls onKeyPress for every key press read from r until
+// onKeyPress stops it or returns an error, ctx is done, or r is exhausted.
+//
+// Unlike ListenContext, it does not touch the terminal and ignores simulated key
+// presses. It is meant for tests and for input that is not an interactive
+// terminal, such as a pipe. Input is parsed like terminal input, except that
+// every rune is delivered as a separate key, and "\r", "\n" and "\r\n" are each
+// delivered as one keys.Enter.
+//
+// ListenReaderContext returns nil when the callback stops it, the callback's
+// error if it returns one, ctx.Err() when ctx is done, io.EOF if r is exhausted
+// first, and an error if reading from r fails.
+//
+// r is read on a separate goroutine, and only while ListenReaderContext waits for
+// input. If ctx is done during a read that blocks, ListenReaderContext returns at
+// once; the goroutine returns when the read does, and drops what it read. Close r
+// to end such a read.
+func ListenReaderContext(ctx context.Context, r io.Reader, onKeyPress func(key keys.Key) (stop bool, err error)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	l := &listener{
 		parser: parser{lineInput: true},
 		reader: startReader(r),
@@ -164,7 +192,7 @@ func ListenReader(r io.Reader, onKeyPress func(key keys.Key) (stop bool, err err
 	}
 	defer l.reader.stop()
 
-	return l.run(context.Background(), onKeyPress)
+	return l.run(ctx, onKeyPress)
 }
 
 // SimulateKeyPress simulate a key press. It can be used to mock user stdin and test your application.

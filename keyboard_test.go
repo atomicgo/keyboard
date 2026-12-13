@@ -1,6 +1,7 @@
 package keyboard
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -342,6 +343,78 @@ func TestListenEscapeTimeout(t *testing.T) {
 	})
 }
 
+func TestListenContextCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ft := newFakeTerminal("a")
+		useTerminal(t, ft)
+
+		ctx, cancel := context.WithCancel(t.Context())
+
+		var got []keys.Key
+
+		err := ListenContext(ctx, func(key keys.Key) (bool, error) {
+			got = append(got, key)
+
+			cancel()
+
+			return false, nil
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("ListenContext() = %v; want %v", err, context.Canceled)
+		}
+
+		if want := []keys.Key{rk("a")}; !reflect.DeepEqual(got, want) {
+			t.Errorf("ListenContext() keys = %v; want %v", got, want)
+		}
+
+		if got := ft.closeCount(); got != 1 {
+			t.Errorf("terminal restored %d times; want 1", got)
+		}
+
+		// synctest.Test fails if the reader goroutine is still blocked in Read.
+	})
+}
+
+func TestListenContextTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ft := newFakeTerminal()
+		useTerminal(t, ft)
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		err := ListenContext(ctx, collect(new([]keys.Key), keys.Enter))
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("ListenContext() = %v; want %v", err, context.DeadlineExceeded)
+		}
+
+		if got := ft.closeCount(); got != 1 {
+			t.Errorf("terminal restored %d times; want 1", got)
+		}
+	})
+}
+
+func TestListenContextAlreadyDone(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	openTerminal = func() (terminal, error) {
+		t.Error("ListenContext() opened the terminal for a done context")
+
+		return nil, errNoTerminal
+	}
+
+	t.Cleanup(func() { openTerminal = noTerminal })
+
+	if err := ListenContext(ctx, collect(new([]keys.Key), keys.Enter)); !errors.Is(err, context.Canceled) {
+		t.Errorf("ListenContext() = %v; want %v", err, context.Canceled)
+	}
+
+	if err := ListenReaderContext(ctx, strings.NewReader("a"), collect(new([]keys.Key), keys.Enter)); !errors.Is(err, context.Canceled) {
+		t.Errorf("ListenReaderContext() = %v; want %v", err, context.Canceled)
+	}
+}
+
 func TestListenReturnsTerminalReadError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ft := newFakeTerminal()
@@ -466,6 +539,49 @@ func TestListenReaderReadsOnlyWhenAsked(t *testing.T) {
 				t.Errorf("ListenReader() keys = %v; want %v", got, []keys.Key{rk(want)})
 			}
 		}
+	})
+}
+
+func TestListenReaderContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, w := io.Pipe()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		errCh := make(chan error, 1)
+		keysCh := make(chan keys.Key, 10)
+
+		go func() {
+			errCh <- ListenReaderContext(ctx, r, func(key keys.Key) (bool, error) {
+				keysCh <- key
+
+				return false, nil
+			})
+		}()
+
+		// A lone escape waits for the escape timeout, like terminal input.
+		_, _ = w.Write([]byte("\x1b"))
+
+		synctest.Wait()
+
+		if len(keysCh) != 0 {
+			t.Fatalf("ListenReaderContext() delivered %v before the escape timeout", <-keysCh)
+		}
+
+		time.Sleep(escapeTimeout)
+		synctest.Wait()
+
+		if got, want := <-keysCh, (keys.Key{Code: keys.Escape}); !reflect.DeepEqual(got, want) {
+			t.Errorf("ListenReaderContext() key = %v; want %v", got, want)
+		}
+
+		cancel()
+
+		if err := <-errCh; !errors.Is(err, context.Canceled) {
+			t.Errorf("ListenReaderContext() = %v; want %v", err, context.Canceled)
+		}
+
+		// Closing the pipe ends the read that was pending when ctx was canceled.
+		_ = w.Close()
 	})
 }
 

@@ -1,9 +1,12 @@
 package keyboard
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"atomicgo.dev/keyboard/keys"
 )
@@ -43,6 +46,34 @@ func ExampleListen_advanced() {
 
 		return false, nil // Return false to continue listening
 	})
+}
+
+func ExampleListenContext() {
+	// Wait ten seconds at most for a typed "y" or "n".
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var answer string
+
+	err := ListenContext(ctx, func(key keys.Key) (stop bool, err error) {
+		if key.Paste {
+			return false, nil // Ignore pasted text
+		}
+
+		switch key.String() {
+		case "y", "n":
+			answer = key.String()
+
+			return true, nil
+		}
+
+		return false, nil
+	})
+	if errors.Is(err, context.DeadlineExceeded) {
+		fmt.Println("\rNo answer")
+	}
+
+	fmt.Println("\rAnswer:", answer)
 }
 
 func ExampleSimulateKeyPress() {
