@@ -564,19 +564,9 @@ func TestListenReaderContext(t *testing.T) {
 			})
 		}()
 
-		// A lone escape waits for the escape timeout, like terminal input.
-		_, _ = w.Write([]byte("\x1b"))
+		_, _ = w.Write([]byte("a"))
 
-		synctest.Wait()
-
-		if len(keysCh) != 0 {
-			t.Fatalf("ListenReaderContext() delivered %v before the escape timeout", <-keysCh)
-		}
-
-		time.Sleep(escapeTimeout)
-		synctest.Wait()
-
-		if got, want := <-keysCh, (keys.Key{Code: keys.Escape}); !reflect.DeepEqual(got, want) {
+		if got, want := <-keysCh, rk("a"); !reflect.DeepEqual(got, want) {
 			t.Errorf("ListenReaderContext() key = %v; want %v", got, want)
 		}
 

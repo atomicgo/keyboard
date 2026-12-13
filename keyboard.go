@@ -24,10 +24,16 @@ var errNoTerminal = errors.New("keyboard: stdin is not a terminal")
 var errCanceled = errors.New("keyboard: read canceled")
 
 const (
-	// escapeTimeout is how long input that ends in the middle of an escape
-	// sequence or a UTF-8 encoded rune waits for the rest before it is parsed
-	// as it is. A lone Escape key press arrives this way.
+	// escapeTimeout is how long terminal input that is a key press on its own
+	// and also the start of an escape sequence waits for the rest of the
+	// sequence. A lone Escape key press arrives this way.
 	escapeTimeout = 50 * time.Millisecond
+
+	// sequenceTimeout is how long the start of an escape sequence that is no
+	// key press on its own waits for its rest before it is dropped. A terminal
+	// writes a sequence in one piece, so a pause in the middle of one comes
+	// from the connection, and the rest still follows.
+	sequenceTimeout = time.Second
 
 	// readerShutdownTimeout bounds how long Listen waits for the terminal reader
 	// to return after it was canceled. On Unix the reader always returns at once;
@@ -89,8 +95,14 @@ func Listen(onKeyPress func(key keys.Key) (stop bool, err error)) error {
 // Terminal answers that arrive on the input, such as cursor position reports,
 // device attributes and OSC replies, are dropped instead of being delivered as
 // key presses. Text pasted while bracketed paste mode is on is delivered with
-// keys.Key.Paste set. An Escape key press is delivered after a short delay that
-// tells it apart from the start of an escape sequence.
+// keys.Key.Paste set.
+//
+// An Escape key press is delivered 50 milliseconds after it arrives, unless
+// more input follows it in that time: an escape also starts the sequences that
+// other keys send. The same holds for Alt+[ and Alt+O, which send the first two
+// bytes of such a sequence. An escape sequence that is cut off after more than
+// that is not typed out as text: it is dropped if its rest does not arrive
+// within a second.
 //
 // Key presses sent with SimulateKeyPress are delivered as well. If stdin is not a
 // terminal, only simulated key presses are delivered.

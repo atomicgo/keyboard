@@ -56,9 +56,14 @@ type chunk struct {
 
 // NewReader returns a Reader that reads key presses from r.
 //
-// Input is decoded like terminal input, except that every rune is delivered as
-// a separate key, and "\r", "\n" and "\r\n" are each delivered as one
-// keys.Enter.
+// Input is decoded like terminal input, with three differences. Every rune is
+// delivered as a separate key. "\r", "\n" and "\r\n" are each delivered as one
+// keys.Enter. And the decoding does not depend on time, so the same bytes give
+// the same key presses however slowly they arrive: an escape sequence or a rune
+// that is cut off waits for its rest until the input ends. That makes a lone
+// "\x1b" the Escape key only at the end of the input, and Alt plus the next key
+// before more input. Write "\x1b[27u" for an Escape key press that more input
+// follows.
 func NewReader(r io.Reader) *Reader {
 	return &Reader{src: r, parser: parser{lineInput: true}}
 }
@@ -142,8 +147,8 @@ func (r *Reader) listen(ctx context.Context, onKeyPress func(key keys.Key) (stop
 
 			timer.Stop()
 
-			if len(r.pending) > 0 {
-				timer.Reset(escapeTimeout)
+			if delay := r.flushDelay(); delay > 0 {
+				timer.Reset(delay)
 
 				timeout = timer.C
 			}
@@ -172,9 +177,28 @@ func (r *Reader) listen(ctx context.Context, onKeyPress func(key keys.Key) (stop
 				arm = true
 
 			default:
-				r.decode(true)
+				r.decode(flushTimeout)
 			}
 		}
+	}
+}
+
+// flushDelay returns how long the pending input waits for its rest before it is
+// flushed, or zero if it is not flushed before the input ends. Only terminal
+// input is flushed by time, because a pause there means that a key press is
+// complete. Other input is decoded the same way however slowly it arrives.
+func (r *Reader) flushDelay() time.Duration {
+	if !r.terminal {
+		return 0
+	}
+
+	switch r.parser.wait {
+	case waitEscape:
+		return escapeTimeout
+	case waitSequence:
+		return sequenceTimeout
+	default:
+		return 0
 	}
 }
 
@@ -202,7 +226,12 @@ func (r *Reader) startRead() {
 func (r *Reader) receive(c chunk) {
 	r.read = nil
 	r.pending = append(r.pending, c.data...)
-	r.decode(c.err != nil)
+
+	if c.err != nil {
+		r.decode(flushEOF)
+	} else {
+		r.decode(flushNone)
+	}
 
 	switch {
 	case c.err == nil:
@@ -216,9 +245,9 @@ func (r *Reader) receive(c chunk) {
 }
 
 // decode moves the key presses in the pending input to the queue. Input that
-// is cut off in the middle of a sequence stays pending unless atEOF is set.
-func (r *Reader) decode(atEOF bool) {
-	pressed, n := r.parser.parse(r.pending, atEOF)
+// is cut off in the middle of a token stays pending unless mode flushes it.
+func (r *Reader) decode(mode flush) {
+	pressed, n := r.parser.parse(r.pending, mode)
 	r.pending = append(r.pending[:0], r.pending[n:]...)
 	r.queue = append(r.queue, pressed...)
 }
@@ -234,7 +263,7 @@ func (r *Reader) finishRead() {
 	select {
 	case c := <-r.read:
 		r.pending = append(r.pending, c.data...)
-		r.decode(false)
+		r.decode(flushNone)
 	case <-time.After(readerShutdownTimeout):
 	}
 

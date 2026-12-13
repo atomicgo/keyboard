@@ -67,6 +67,7 @@ var sequences = map[string]keys.Key{
 
 	// Miscellaneous keys
 	"\x1b[Z":      {Code: keys.ShiftTab},
+	"\x1b[27u":    {Code: keys.Escape}, // kitty keyboard protocol
 	"\x1b[3~":     {Code: keys.Delete},
 	"\x1b[3;3~":   {Code: keys.Delete, AltPressed: true},
 	"\x1b[1~":     {Code: keys.Home},
@@ -215,11 +216,54 @@ const (
 	tokenKey tokenKind = iota
 	// tokenIgnored is input that is not a key press: a terminal answer such as
 	// a cursor position report, device attributes or an OSC color reply, an
-	// unknown escape sequence, or bytes that are not valid UTF-8.
+	// unknown or cut off escape sequence, or bytes that are not valid UTF-8.
 	tokenIgnored
 	// tokenPasteStart and tokenPasteEnd are the bracketed paste markers.
 	tokenPasteStart
 	tokenPasteEnd
+
+	// The remaining kinds stand for input that ends in the middle of a token.
+	// Such a token has a length of zero.
+
+	// tokenAmbiguous is input that is a key press if nothing follows it, and
+	// the start of an escape sequence otherwise: a lone escape, or an escape
+	// and the first byte of a sequence, which is also what alt+[ sends.
+	tokenAmbiguous
+	// tokenCutOff is the start of an escape sequence that is no key press on
+	// its own.
+	tokenCutOff
+	// tokenCutOffRune is the start of a UTF-8 encoded rune.
+	tokenCutOffRune
+)
+
+// flush says what a parser does with a token that the end of the input cuts off.
+type flush int
+
+const (
+	// flushNone keeps the token, because more input may follow.
+	flushNone flush = iota
+	// flushTimeout is for input that nothing has followed for a while. An
+	// ambiguous token becomes its key press and a cut off escape sequence is
+	// dropped. The start of a rune and a paste that has not ended are kept,
+	// because nothing but their rest can follow them.
+	flushTimeout
+	// flushEOF is for the end of the input. It resolves like flushTimeout and
+	// drops what flushTimeout keeps.
+	flushEOF
+)
+
+// wait says how long the input that a parser has not consumed waits for its
+// rest before the parser is asked to flush it.
+type wait int
+
+const (
+	// waitNone is for no pending input, and for input that waits for as long
+	// as it takes.
+	waitNone wait = iota
+	// waitEscape is for a tokenAmbiguous.
+	waitEscape
+	// waitSequence is for a tokenCutOff.
+	waitSequence
 )
 
 // parser splits raw input into key presses. It carries the state that spans
@@ -233,6 +277,9 @@ type parser struct {
 	// a file or a pipe uses them to end lines.
 	lineInput bool
 
+	// wait is set by parse.
+	wait wait
+
 	inPaste    bool
 	lastWasCR  bool
 	keys       []keys.Key
@@ -242,18 +289,18 @@ type parser struct {
 
 // parse returns the key presses in input and the number of bytes it consumed.
 //
-// If atEOF is false and input ends in the middle of an escape sequence or a
-// UTF-8 encoded rune, parse stops before it, and the caller passes the rest
-// again together with more input. If atEOF is true, parse consumes all input
-// and treats a cut off sequence as the keys it starts with: a lone "\x1b" is
-// the Escape key.
-func (p *parser) parse(input []byte, atEOF bool) ([]keys.Key, int) {
+// If input ends in the middle of an escape sequence, a UTF-8 encoded rune or a
+// paste, parse stops before the token that is cut off, unless mode says to
+// flush it. The caller passes the rest again together with more input, or
+// alone with another mode once p.wait has passed.
+func (p *parser) parse(input []byte, mode flush) ([]keys.Key, int) {
 	p.keys = nil
+	p.wait = waitNone
 	pos := 0
 
 	for pos < len(input) {
 		if p.inPaste {
-			n := p.pasted(input[pos:], atEOF)
+			n := p.pasted(input[pos:], mode == flushEOF)
 			if n == 0 {
 				break
 			}
@@ -263,8 +310,16 @@ func (p *parser) parse(input []byte, atEOF bool) ([]keys.Key, int) {
 			continue
 		}
 
-		key, kind, n := nextToken(input[pos:], atEOF)
+		key, kind, n := nextToken(input[pos:], mode)
 		if n == 0 {
+			switch kind {
+			case tokenAmbiguous:
+				p.wait = waitEscape
+			case tokenCutOff:
+				p.wait = waitSequence
+			default:
+			}
+
 			break
 		}
 
@@ -275,7 +330,7 @@ func (p *parser) parse(input []byte, atEOF bool) ([]keys.Key, int) {
 			p.add(key)
 		case tokenPasteStart:
 			p.inPaste = true
-		case tokenIgnored, tokenPasteEnd:
+		default:
 		}
 	}
 
@@ -382,24 +437,37 @@ func (p *parser) flush() {
 }
 
 // nextToken parses the token at the start of input and returns its length. A
-// length of zero means that input ends in the middle of the token and atEOF is
-// false. If atEOF is true, the length is never zero for non-empty input.
-func nextToken(input []byte, atEOF bool) (keys.Key, tokenKind, int) {
+// length of zero means that input ends in the middle of the token and mode
+// keeps such a token. The kind then says what the token starts.
+func nextToken(input []byte, mode flush) (keys.Key, tokenKind, int) {
 	if key, n, ok := matchSequence(input); ok {
 		return key, tokenKey, n
 	}
 
-	if !atEOF && escapePrefixes[string(input)] {
-		return keys.Key{}, tokenKey, 0
-	}
-
 	if input[0] != internal.KeyEscape {
-		return decodeRune(input, atEOF)
+		return decodeRune(input, mode)
 	}
 
+	key, kind, n := escapeToken(input, mode)
+
+	// Input that is a token by itself can still be the start of a known
+	// sequence: "\x1bO" is alt+O and starts "\x1bOP", which is F1.
+	if n > 0 && mode == flushNone && escapePrefixes[string(input)] {
+		if kind == tokenKey {
+			return keys.Key{}, tokenAmbiguous, 0
+		}
+
+		return keys.Key{}, tokenCutOff, 0
+	}
+
+	return key, kind, n
+}
+
+// escapeToken parses a token that starts with an escape and is no known sequence.
+func escapeToken(input []byte, mode flush) (keys.Key, tokenKind, int) {
 	if len(input) == 1 {
-		if !atEOF {
-			return keys.Key{}, tokenKey, 0
+		if mode == flushNone {
+			return keys.Key{}, tokenAmbiguous, 0
 		}
 
 		return keys.Key{Code: keys.Escape}, tokenKey, 1
@@ -407,13 +475,17 @@ func nextToken(input []byte, atEOF bool) (keys.Key, tokenKind, int) {
 
 	switch input[1] {
 	case '[':
-		return controlSequence(input, atEOF)
+		return controlSequence(input, mode)
 	case ']', 'P', 'X', '^', '_':
-		return controlString(input, atEOF)
+		return controlString(input, mode)
 	case internal.KeyEscape:
-		if len(input) > 2 && (input[2] == '[' || input[2] == 'O') {
+		if len(input) == 2 && mode == flushNone {
+			return keys.Key{}, tokenAmbiguous, 0
+		}
+
+		if len(input) > 2 && startsSequence(input[2]) {
 			// Escape followed by an escape sequence is the key typed with alt.
-			key, kind, n := nextToken(input[1:], atEOF)
+			key, kind, n := nextToken(input[1:], mode)
 			if n == 0 {
 				return key, kind, 0
 			}
@@ -427,7 +499,7 @@ func nextToken(input []byte, atEOF bool) (keys.Key, tokenKind, int) {
 	}
 
 	// An escape followed by another key means the key was typed with alt held down.
-	key, kind, n := decodeRune(input[1:], atEOF)
+	key, kind, n := decodeRune(input[1:], mode)
 	if n == 0 {
 		return key, kind, 0
 	}
@@ -441,10 +513,21 @@ func nextToken(input []byte, atEOF bool) (keys.Key, tokenKind, int) {
 	return key, tokenKey, n + 1
 }
 
+// startsSequence reports whether an escape followed by b starts an escape
+// sequence or a control string.
+func startsSequence(b byte) bool {
+	switch b {
+	case '[', 'O', ']', 'P', 'X', '^', '_':
+		return true
+	default:
+		return false
+	}
+}
+
 // decodeRune parses the UTF-8 encoded rune at the start of input.
-func decodeRune(input []byte, atEOF bool) (keys.Key, tokenKind, int) {
-	if !atEOF && !utf8.FullRune(input) {
-		return keys.Key{}, tokenKey, 0
+func decodeRune(input []byte, mode flush) (keys.Key, tokenKind, int) {
+	if mode != flushEOF && !utf8.FullRune(input) {
+		return keys.Key{}, tokenCutOffRune, 0
 	}
 
 	r, size := utf8.DecodeRune(input)
@@ -455,13 +538,19 @@ func decodeRune(input []byte, atEOF bool) (keys.Key, tokenKind, int) {
 	return runeKey(r), tokenKey, size
 }
 
+// altKey returns the key for an escape followed by b and nothing that would
+// make the two an escape sequence. It is the key b typed with alt.
+func altKey(b byte) keys.Key {
+	return keys.Key{Code: keys.RuneKey, Runes: []rune{rune(b)}, AltPressed: true}
+}
+
 // controlSequence parses a CSI sequence: "\x1b[", parameter bytes, intermediate
 // bytes and a final byte. Known sequences were matched before, so a complete
 // sequence here is a paste marker or something to ignore, such as a cursor
-// position report or a device attributes answer. Input that breaks the syntax
-// is alt+[ followed by the rest as typed keys.
-func controlSequence(input []byte, atEOF bool) (keys.Key, tokenKind, int) {
-	altBracket := keys.Key{Code: keys.RuneKey, Runes: []rune{'['}, AltPressed: true}
+// position report or a device attributes answer. A sequence that is cut off or
+// broken by a byte that cannot be part of it is ignored up to that point,
+// unless it is nothing but its first two bytes: those are alt+[.
+func controlSequence(input []byte, mode flush) (keys.Key, tokenKind, int) {
 	i := 2
 
 	for i < len(input) && input[i] >= 0x30 && input[i] <= 0x3f {
@@ -472,11 +561,8 @@ func controlSequence(input []byte, atEOF bool) (keys.Key, tokenKind, int) {
 		i++
 	}
 
-	switch {
-	case i == len(input) && !atEOF:
-		return keys.Key{}, tokenKey, 0
-	case i == len(input) || input[i] < 0x40 || input[i] > 0x7e:
-		return altBracket, tokenKey, 2
+	if i == len(input) || input[i] < 0x40 || input[i] > 0x7e {
+		return cutOff(input, i, mode)
 	}
 
 	switch seq := input[:i+1]; {
@@ -489,14 +575,28 @@ func controlSequence(input []byte, atEOF bool) (keys.Key, tokenKind, int) {
 	}
 }
 
+// cutOff returns the token for an escape sequence that does not continue at
+// input[n], because input ends there or because the byte there cannot be part
+// of the sequence.
+func cutOff(input []byte, n int, mode flush) (keys.Key, tokenKind, int) {
+	switch {
+	case n == len(input) && mode == flushNone && n == 2:
+		return keys.Key{}, tokenAmbiguous, 0
+	case n == len(input) && mode == flushNone:
+		return keys.Key{}, tokenCutOff, 0
+	case n == 2:
+		return altKey(input[1]), tokenKey, 2
+	default:
+		return keys.Key{}, tokenIgnored, n
+	}
+}
+
 // controlString parses an OSC, DCS, SOS, PM or APC string, which terminals use
 // to answer queries such as the OSC 11 background color. A string ends with BEL
 // or with ST ("\x1b\\"). An escape that does not start ST aborts the string. A
-// string that never ends is alt plus its introducer followed by the rest as
-// typed keys.
-func controlString(input []byte, atEOF bool) (keys.Key, tokenKind, int) {
-	altIntroducer := keys.Key{Code: keys.RuneKey, Runes: []rune{rune(input[1])}, AltPressed: true}
-
+// string that never ends is ignored, unless it is nothing but its first two
+// bytes: those are alt plus the second one.
+func controlString(input []byte, mode flush) (keys.Key, tokenKind, int) {
 	for i := 2; i < len(input); i++ {
 		switch input[i] {
 		case internal.KeyBELL:
@@ -505,21 +605,17 @@ func controlString(input []byte, atEOF bool) (keys.Key, tokenKind, int) {
 			switch {
 			case i+1 < len(input) && input[i+1] == '\\':
 				return keys.Key{}, tokenIgnored, i + 2
-			case i+1 == len(input) && !atEOF:
-				return keys.Key{}, tokenKey, 0
-			case i == 2:
-				return altIntroducer, tokenKey, 2
+			case i+1 == len(input) && mode == flushNone && i == 2:
+				return keys.Key{}, tokenAmbiguous, 0
+			case i+1 == len(input) && mode == flushNone:
+				return keys.Key{}, tokenCutOff, 0
 			default:
-				return keys.Key{}, tokenIgnored, i
+				return cutOff(input, i, flushEOF)
 			}
 		}
 	}
 
-	if !atEOF {
-		return keys.Key{}, tokenKey, 0
-	}
-
-	return altIntroducer, tokenKey, 2
+	return cutOff(input, len(input), mode)
 }
 
 // matchSequence returns the key for the longest known escape sequence at the

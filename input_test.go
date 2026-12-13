@@ -38,8 +38,13 @@ func parseChunks(p *parser, chunks []string) []keys.Key {
 	)
 
 	for i, c := range chunks {
+		mode := flushNone
+		if i == len(chunks)-1 {
+			mode = flushEOF
+		}
+
 		pending = append(pending, c...)
-		parsed, n := p.parse(pending, i == len(chunks)-1)
+		parsed, n := p.parse(pending, mode)
 		got = append(got, parsed...)
 		pending = pending[n:]
 	}
@@ -122,9 +127,14 @@ func TestParse(t *testing.T) {
 		{"alt+escape", "\x1b\x1b", []keys.Key{alt(keys.Key{Code: keys.Escape})}},
 		{"alt+unknown modifier sequence", "\x1b\x1b[1;5C", []keys.Key{alt(keys.Key{Code: keys.CtrlRight})}},
 		{"alt+[ before a byte that ends no sequence", "\x1b[\x01", []keys.Key{alt(rk("[")), {Code: keys.CtrlA}}},
-		{"cut off sequence at the end", "\x1b[1;5", []keys.Key{alt(rk("[")), rk("1"), rk(";"), rk("5")}},
-		{"unterminated OSC at the end", "\x1b]", []keys.Key{alt(rk("]"))}},
-		{"unterminated OSC with text at the end", "\x1b]ab", []keys.Key{alt(rk("]")), rk("a"), rk("b")}},
+		{"alt+[ at the end", "\x1b[", []keys.Key{alt(rk("["))}},
+		{"alt+alt+[ at the end", "\x1b\x1b[", []keys.Key{alt(rk("["))}},
+		{"cut off sequence at the end", "\x1b[1;5", nil},
+		{"sequence broken by a control character", "\x1b[1;5\x01", []keys.Key{{Code: keys.CtrlA}}},
+		{"sequence broken by a rune", "\x1b[1;5ä", []keys.Key{rk("ä")}},
+		{"alt+] at the end", "\x1b]", []keys.Key{alt(rk("]"))}},
+		{"unterminated OSC at the end", "\x1b]ab", nil},
+		{"escape as the kitty keyboard protocol sends it", "\x1b[27ua", []keys.Key{{Code: keys.Escape}, rk("a")}},
 		{"OSC aborted by an escape sequence", "\x1b]11;x\x1b[A", []keys.Key{{Code: keys.Up}}},
 		{"alt+] before an arrow key", "\x1b]\x1b[A", []keys.Key{alt(rk("]")), {Code: keys.Up}}},
 		{"invalid UTF-8 is skipped", "a\xffb", []keys.Key{rk("a"), rk("b")}},
@@ -211,7 +221,7 @@ func TestParseGroupsRunes(t *testing.T) {
 	for _, tt := range tests {
 		p := parser{groupRunes: true}
 
-		got, n := p.parse([]byte(tt.input), true)
+		got, n := p.parse([]byte(tt.input), flushEOF)
 		if !reflect.DeepEqual(got, tt.want) || n != len(tt.input) {
 			t.Errorf("parse(%q) = %v, %d; want %v, %d", tt.input, got, n, tt.want, len(tt.input))
 		}
@@ -235,9 +245,67 @@ func TestParseWaitsForIncompleteInput(t *testing.T) {
 	for _, input := range []string{"\x1b", "\x1b[", "\x1b[1;5", "\xc3", "\x1b\xc3", "\x1b]11;rgb:", "\x1b]11;x\x1b", "\x1b\x1b["} {
 		var p parser
 
-		got, n := p.parse([]byte("a"+input), false)
+		got, n := p.parse([]byte("a"+input), flushNone)
 		if want := []keys.Key{rk("a")}; n != 1 || !reflect.DeepEqual(got, want) {
 			t.Errorf("parse(%q) = %v, %d; want %v, 1", "a"+input, got, n, want)
+		}
+	}
+}
+
+func TestParseFlush(t *testing.T) {
+	escape := keys.Key{Code: keys.Escape}
+
+	// What the parser makes of input that is cut off, when a timeout flushes
+	// it and when the input ends. kept is the number of bytes that a timeout
+	// leaves for later.
+	tests := []struct {
+		input     string
+		wait      wait
+		onTimeout []keys.Key
+		kept      int
+		atEOF     []keys.Key
+	}{
+		{"\x1b", waitEscape, []keys.Key{escape}, 0, []keys.Key{escape}},
+		{"\x1b\x1b", waitEscape, []keys.Key{alt(escape)}, 0, []keys.Key{alt(escape)}},
+		{"\x1b[", waitEscape, []keys.Key{alt(rk("["))}, 0, []keys.Key{alt(rk("["))}},
+		{"\x1bO", waitEscape, []keys.Key{alt(rk("O"))}, 0, []keys.Key{alt(rk("O"))}},
+		{"\x1b\x1b[", waitEscape, []keys.Key{alt(rk("["))}, 0, []keys.Key{alt(rk("["))}},
+		{"\x1b]", waitEscape, []keys.Key{alt(rk("]"))}, 0, []keys.Key{alt(rk("]"))}},
+		{"\x1b]\x1b", waitEscape, []keys.Key{alt(rk("]")), escape}, 0, []keys.Key{alt(rk("]")), escape}},
+		{"\x1b[1;5", waitSequence, nil, 0, nil},
+		{"\x1b[?", waitSequence, nil, 0, nil},
+		{"\x1b\x1b[1", waitSequence, nil, 0, nil},
+		{"\x1b[O", waitSequence, nil, 0, nil},
+		{"\x1b]11;rgb:", waitSequence, nil, 0, nil},
+		{"\x1b]11;x\x1b", waitSequence, []keys.Key{escape}, 0, []keys.Key{escape}},
+		{"\xc3", waitNone, nil, 1, nil},
+		{"\xf0\x9f\x98", waitNone, nil, 3, nil},
+		{"\x1b\xc3", waitNone, nil, 2, []keys.Key{escape}},
+		{"\x1b[200~ab\x1b[20", waitNone, []keys.Key{pasted(rk("a")), pasted(rk("b"))}, 4, []keys.Key{
+			pasted(rk("a")), pasted(rk("b")), pasted(escape), pasted(rk("[")), pasted(rk("2")), pasted(rk("0")),
+		}},
+	}
+
+	for _, tt := range tests {
+		var p parser
+
+		got, n := p.parse([]byte(tt.input), flushNone)
+		if len(got) != 0 && n == 0 || p.wait != tt.wait {
+			t.Errorf("parse(%q, flushNone) = %v, %d and waits %d; want wait %d", tt.input, got, n, p.wait, tt.wait)
+		}
+
+		rest := tt.input[n:]
+
+		more, n := p.parse([]byte(rest), flushTimeout)
+		if got = append(got, more...); !reflect.DeepEqual(got, tt.onTimeout) || len(rest)-n != tt.kept || p.wait != waitNone {
+			t.Errorf("parse(%q, flushTimeout) = %v and keeps %d bytes; want %v and %d bytes", tt.input, got, len(rest)-n, tt.onTimeout, tt.kept)
+		}
+
+		p = parser{}
+
+		got, n = p.parse([]byte(tt.input), flushEOF)
+		if !reflect.DeepEqual(got, tt.atEOF) || n != len(tt.input) {
+			t.Errorf("parse(%q, flushEOF) = %v, %d; want %v, %d", tt.input, got, n, tt.atEOF, len(tt.input))
 		}
 	}
 }
@@ -278,14 +346,14 @@ func FuzzParse(f *testing.F) {
 
 		cut := min(int(split), len(input))
 
-		_, n := p.parse(input[:cut], false)
+		_, n := p.parse(input[:cut], flushNone)
 		if n > cut {
 			t.Fatalf("parse(%q, false) consumed %d bytes of %d", input[:cut], n, cut)
 		}
 
 		rest := slices.Concat(input[n:cut], input[cut:])
 
-		_, n = p.parse(rest, true)
+		_, n = p.parse(rest, flushEOF)
 		if n != len(rest) {
 			t.Fatalf("parse(%q, true) consumed %d bytes; want %d", rest, n, len(rest))
 		}
