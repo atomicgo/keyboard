@@ -113,3 +113,29 @@ func ExampleListenReader() {
 	// up
 	// enter
 }
+
+func ExampleReader() {
+	// One input answers two questions. The second answer was read together
+	// with the first one, and the Reader keeps it for the second listener.
+	input := NewReader(strings.NewReader("y\rn\r"))
+
+	for _, question := range []string{"Continue?", "Overwrite?"} {
+		var answer string
+
+		_ = input.Listen(context.Background(), func(key keys.Key) (stop bool, err error) {
+			if key.Code == keys.Enter {
+				return true, nil
+			}
+
+			answer += key.String()
+
+			return false, nil
+		})
+
+		fmt.Println(question, answer)
+	}
+
+	// Output:
+	// Continue? y
+	// Overwrite? n
+}

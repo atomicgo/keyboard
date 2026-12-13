@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,8 +12,9 @@ import (
 	"atomicgo.dev/keyboard/keys"
 )
 
-// ErrAlreadyListening is returned by Listen when another Listen call is still running.
-// Only one listener can own the terminal and the simulated key presses at a time.
+// ErrAlreadyListening is returned by Listen, ListenContext and Reader.Listen
+// when another call on the same input is still running. Only one listener can
+// read an input at a time.
 var ErrAlreadyListening = errors.New("keyboard: a listener is already running")
 
 // errNoTerminal is returned by openTerminal when stdin is not an interactive terminal.
@@ -39,11 +39,14 @@ const (
 )
 
 var (
-	listening   atomic.Bool
 	mockChannel = make(chan keys.Key)
 
 	// openTerminal is a variable so tests can replace the system terminal.
 	openTerminal = openSystemTerminal
+
+	// terminalInput reads the key presses of every Listen and ListenContext
+	// call. Its input is the terminal that the running call has opened.
+	terminalInput = &Reader{terminal: true, parser: parser{groupRunes: true}}
 )
 
 // terminal is an interactive input device that has been switched to raw mode.
@@ -94,41 +97,36 @@ func Listen(onKeyPress func(key keys.Key) (stop bool, err error)) error {
 //
 // ListenContext returns nil when the callback stops it, the callback's error if
 // it returns one, ctx.Err() when ctx is done, and an error if reading from the
-// terminal fails. It can be called any number of times, one after another. It
-// returns ErrAlreadyListening if it is called while another call of Listen or
-// ListenContext is still running, for example from inside the callback.
+// terminal fails. It returns ErrAlreadyListening if it is called while another
+// call of Listen or ListenContext is still running, for example from inside the
+// callback.
+//
+// ListenContext can be called any number of times, one after another. Input that
+// a call has read but not delivered goes to the next call, so key presses that
+// were typed ahead for the next prompt are not lost.
 func ListenContext(ctx context.Context, onKeyPress func(key keys.Key) (stop bool, err error)) (err error) {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
 
-	if !listening.CompareAndSwap(false, true) {
+	in := terminalInput
+
+	if !in.busy.CompareAndSwap(false, true) {
 		return ErrAlreadyListening
 	}
-	defer listening.Store(false)
-
-	l := &listener{
-		parser:    parser{groupRunes: true},
-		simulated: mockChannel,
-		readError: func(err error) error {
-			return fmt.Errorf("keyboard: failed to read from terminal: %w", err)
-		},
-	}
+	defer in.busy.Store(false)
 
 	term, openErr := openTerminal()
 
 	switch {
 	case openErr == nil:
-		l.reader = startReader(term)
+		in.src = term
 
 		defer func() {
-			l.reader.stop()
-			term.Cancel()
+			in.src = nil
 
-			select {
-			case <-l.reader.exited:
-			case <-time.After(readerShutdownTimeout):
-			}
+			term.Cancel()
+			in.finishRead()
 
 			if closeErr := term.Close(); closeErr != nil && err == nil {
 				err = fmt.Errorf("keyboard: failed to restore terminal: %w", closeErr)
@@ -141,11 +139,12 @@ func ListenContext(ctx context.Context, onKeyPress func(key keys.Key) (stop bool
 		return openErr
 	}
 
-	return l.run(ctx, onKeyPress)
+	return in.listen(ctx, onKeyPress)
 }
 
 // ListenReader calls a callback function for every key press read from r. It
-// is ListenReaderContext with a context that is never done.
+// is ListenReaderContext with a context that is never done, and like it meant
+// for a single listener on r.
 //
 // Example:
 //
@@ -158,41 +157,16 @@ func ListenReader(r io.Reader, onKeyPress func(key keys.Key) (stop bool, err err
 }
 
 // ListenReaderContext calls onKeyPress for every key press read from r until
-// onKeyPress stops it or returns an error, ctx is done, or r is exhausted.
+// onKeyPress stops it or returns an error, ctx is done, or r is exhausted. It
+// is a Reader that is used for a single Listen call.
 //
-// Unlike ListenContext, it does not touch the terminal and ignores simulated key
-// presses. It is meant for tests and for input that is not an interactive
-// terminal, such as a pipe. Input is parsed like terminal input, except that
-// every rune is delivered as a separate key, and "\r", "\n" and "\r\n" are each
-// delivered as one keys.Enter.
-//
-// ListenReaderContext returns nil when the callback stops it, the callback's
-// error if it returns one, ctx.Err() when ctx is done, io.EOF if r is exhausted
-// first, and an error if reading from r fails.
-//
-// r is read on a separate goroutine, and only while ListenReaderContext waits for
-// input. If ctx is done during a read that blocks, ListenReaderContext returns at
-// once; the goroutine returns when the read does, and drops what it read. Close r
-// to end such a read.
+// Input that ListenReaderContext has read from r but not delivered when it
+// returns is discarded: key presses after the one that stopped it, and the
+// result of a read that still blocks when ctx is done. To listen on the same
+// input again without losing any of it, create a Reader with NewReader and
+// call its Listen method every time.
 func ListenReaderContext(ctx context.Context, r io.Reader, onKeyPress func(key keys.Key) (stop bool, err error)) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	l := &listener{
-		parser: parser{lineInput: true},
-		reader: startReader(r),
-		readError: func(err error) error {
-			if errors.Is(err, io.EOF) {
-				return io.EOF
-			}
-
-			return fmt.Errorf("keyboard: failed to read input: %w", err)
-		},
-	}
-	defer l.reader.stop()
-
-	return l.run(ctx, onKeyPress)
+	return NewReader(r).Listen(ctx, onKeyPress)
 }
 
 // SimulateKeyPress simulate a key press. It can be used to mock user stdin and test your application.
@@ -229,163 +203,6 @@ func SimulateKeyPress(input ...any) error {
 	}
 
 	return nil
-}
-
-// listener delivers key presses from an input reader and from simulated key
-// presses to a callback.
-type listener struct {
-	parser    parser
-	reader    *reader         // nil when only simulated key presses arrive
-	simulated <-chan keys.Key // nil when simulated key presses are ignored
-	readError func(error) error
-}
-
-func (l *listener) run(ctx context.Context, onKeyPress func(key keys.Key) (stop bool, err error)) error {
-	var (
-		chunks  <-chan chunk
-		pending []byte
-		timeout <-chan time.Time
-	)
-
-	timer := time.NewTimer(escapeTimeout)
-	timer.Stop()
-
-	defer timer.Stop()
-
-	if l.reader != nil {
-		chunks = l.reader.chunks
-	}
-
-	for {
-		if l.reader != nil {
-			l.reader.request()
-		}
-
-		var (
-			pressed []keys.Key
-			readErr error
-		)
-
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-
-		case key := <-l.simulated:
-			pressed = []keys.Key{key}
-
-		case c := <-chunks:
-			l.reader.requested = false
-			readErr = c.err
-
-			var n int
-
-			pending = append(pending, c.data...)
-			pressed, n = l.parser.parse(pending, readErr != nil)
-			pending = append(pending[:0], pending[n:]...)
-
-			// Wait a little for the rest of a cut off sequence, then take it as it is.
-			timer.Stop()
-
-			timeout = nil
-
-			if len(pending) > 0 {
-				timer.Reset(escapeTimeout)
-				timeout = timer.C
-			}
-
-		case <-timeout:
-			timeout = nil
-			pressed, _ = l.parser.parse(pending, true)
-			pending = pending[:0]
-		}
-
-		for _, key := range pressed {
-			stop, err := onKeyPress(key)
-			if err != nil {
-				return err
-			}
-
-			if stop {
-				return nil
-			}
-		}
-
-		if readErr != nil {
-			return l.readError(readErr)
-		}
-	}
-}
-
-// chunk is the result of a single read.
-type chunk struct {
-	data []byte
-	err  error
-}
-
-// reader reads from an io.Reader on its own goroutine. It reads only after a
-// request, so it never consumes input that no listener asked for. The goroutine
-// returns after stop, as soon as a pending read returns.
-type reader struct {
-	requests  chan struct{}
-	requested bool
-	chunks    chan chunk
-	done      chan struct{}
-	exited    chan struct{}
-}
-
-func startReader(r io.Reader) *reader {
-	rd := &reader{
-		requests: make(chan struct{}, 1),
-		chunks:   make(chan chunk),
-		done:     make(chan struct{}),
-		exited:   make(chan struct{}),
-	}
-
-	go rd.loop(r)
-
-	return rd
-}
-
-func (rd *reader) loop(r io.Reader) {
-	defer close(rd.exited)
-
-	buf := make([]byte, readBufferSize)
-
-	for {
-		select {
-		case <-rd.requests:
-		case <-rd.done:
-			return
-		}
-
-		n, err := r.Read(buf)
-		if errors.Is(err, errCanceled) {
-			return
-		}
-
-		select {
-		case rd.chunks <- chunk{data: slices.Clone(buf[:n]), err: err}:
-		case <-rd.done:
-			return
-		}
-
-		if err != nil {
-			return
-		}
-	}
-}
-
-// request starts the next read unless one is already pending.
-func (rd *reader) request() {
-	if !rd.requested {
-		rd.requested = true
-		rd.requests <- struct{}{}
-	}
-}
-
-// stop tells the goroutine to return. It does not wait.
-func (rd *reader) stop() {
-	close(rd.done)
 }
 
 // cancelOnce is embedded by terminal implementations to make Cancel idempotent.

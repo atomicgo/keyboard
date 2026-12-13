@@ -34,6 +34,8 @@ func noTerminal() (terminal, error) {
 type fakeTerminal struct {
 	input   chan string
 	readErr error
+	// onCancel is input that a Read returns when it is canceled while it blocks.
+	onCancel string
 
 	mu     sync.Mutex
 	closed int
@@ -85,6 +87,10 @@ func (fs *fakeSession) Read(p []byte) (int, error) {
 	case in := <-fs.ft.input:
 		return copy(p, in), nil
 	case <-fs.done:
+		if fs.ft.onCancel != "" {
+			return copy(p, fs.ft.onCancel), nil
+		}
+
 		return 0, errCanceled
 	}
 }
