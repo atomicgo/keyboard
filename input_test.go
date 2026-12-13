@@ -242,7 +242,7 @@ func TestParseLineInput(t *testing.T) {
 }
 
 func TestParseWaitsForIncompleteInput(t *testing.T) {
-	for _, input := range []string{"\x1b", "\x1b[", "\x1b[1;5", "\xc3", "\x1b\xc3", "\x1b]11;rgb:", "\x1b]11;x\x1b", "\x1b\x1b["} {
+	for _, input := range []string{"\x1b", "\x1b[", "\x1b[1;5", "\xc3", "\x1b\xc3", "\x1b]", "\x1b]\x1b", "\x1b\x1b["} {
 		var p parser
 
 		got, n := p.parse([]byte("a"+input), flushNone)
@@ -307,6 +307,108 @@ func TestParseFlush(t *testing.T) {
 		if !reflect.DeepEqual(got, tt.atEOF) || n != len(tt.input) {
 			t.Errorf("parse(%q, flushEOF) = %v, %d; want %v, %d", tt.input, got, n, tt.atEOF, len(tt.input))
 		}
+	}
+}
+
+// feed passes input to p in reads of size bytes, the way a Reader does, and
+// returns the keys and the largest number of bytes that a read left undecoded.
+func feed(p *parser, input []byte, size int) (got []keys.Key, maxPending int) {
+	var pending []byte
+
+	for len(input) > 0 {
+		n := min(size, len(input))
+		pending = append(pending, input[:n]...)
+		input = input[n:]
+
+		parsed, consumed := p.parse(pending, flushNone)
+		got = append(got, parsed...)
+		pending = append(pending[:0], pending[consumed:]...)
+		maxPending = max(maxPending, len(pending))
+	}
+
+	return got, maxPending
+}
+
+func TestParseBoundsPendingInput(t *testing.T) {
+	const size = 1 << 20
+
+	// Sequences that never end must not pile up: every read would scan the
+	// pile again.
+	tests := map[string]string{
+		"CSI parameters":    "\x1b[" + strings.Repeat("1", size),
+		"CSI intermediates": "\x1b[" + strings.Repeat(" ", size),
+		"OSC":               "\x1b]" + strings.Repeat("1", size),
+		"DCS":               "\x1bP" + strings.Repeat("1", size),
+		"APC with runes":    "\x1b_" + strings.Repeat("ä", size/2),
+		"paste":             "\x1b[200~" + strings.Repeat("\x1b[20", size/5),
+		"alt+escape":        strings.Repeat("\x1b", size),
+		"cut off runes":     strings.Repeat("\xf0\x9f\x98", size/3),
+	}
+
+	for name, input := range tests {
+		t.Run(name, func(t *testing.T) {
+			var p parser
+
+			if _, pending := feed(&p, []byte(input), readBufferSize); pending > maxCSILen {
+				t.Errorf("parse() left %d bytes undecoded; want %d at most", pending, maxCSILen)
+			}
+		})
+	}
+}
+
+func TestParseControlStrings(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  []keys.Key
+	}{
+		{"ended by BEL", "\x1b]0;title\x07a", []keys.Key{rk("a")}},
+		{"ended by ST", "\x1bPdata\x1b\\a", []keys.Key{rk("a")}},
+		{"empty", "\x1b]\x07a\x1b]\x1b\\b", []keys.Key{rk("a"), rk("b")}},
+		{"runes", "\x1b]0;täst€\x07a", []keys.Key{rk("a")}},
+		{"long", "\x1b]52;c;" + strings.Repeat("QUJD", 10_000) + "\x07a", []keys.Key{rk("a")}},
+		{"aborted by a control character", "\x1b]0;title\x03a", []keys.Key{{Code: keys.CtrlC}, rk("a")}},
+		{"aborted by enter", "\x1b^pm\ra", []keys.Key{{Code: keys.Enter}, rk("a")}},
+		{"aborted by an escape sequence", "\x1b_apc\x1b[Aa", []keys.Key{{Code: keys.Up}, rk("a")}},
+		{"alt+P before a control character", "\x1bP\x03", []keys.Key{alt(rk("P")), {Code: keys.CtrlC}}},
+		{"never ended", "\x1bXsos", nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			checkChunkings(t, tt.input, tt.want)
+		})
+	}
+}
+
+func TestParseLongControlSequence(t *testing.T) {
+	// A sequence is given up after maxCSILen bytes, and what follows is
+	// input again.
+	input := "\x1b[" + strings.Repeat("1", maxCSILen-2) + "23~a"
+
+	checkChunkings(t, input, []keys.Key{rk("2"), rk("3"), rk("~"), rk("a")})
+	checkChunkings(t, "\x1b["+strings.Repeat("1", maxCSILen-3)+"~a", []keys.Key{rk("a")})
+}
+
+func BenchmarkParse(b *testing.B) {
+	inputs := map[string]string{
+		"text":             strings.Repeat("hello world ", 1<<12),
+		"arrow keys":       strings.Repeat("\x1b[A\x1b[1;5C", 1<<12),
+		"unterminated OSC": "\x1b]" + strings.Repeat("1", 1<<16),
+		"unterminated CSI": "\x1b[" + strings.Repeat("1", 1<<16),
+		"paste":            "\x1b[200~" + strings.Repeat("pasted text ", 1<<12),
+	}
+
+	for name, input := range inputs {
+		b.Run(name, func(b *testing.B) {
+			b.SetBytes(int64(len(input)))
+
+			for b.Loop() {
+				p := parser{groupRunes: true}
+
+				feed(&p, []byte(input), readBufferSize)
+			}
+		})
 	}
 }
 

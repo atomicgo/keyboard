@@ -170,9 +170,11 @@ var hexCodes = map[string]keys.Key{
 	"1b5b48": {Code: keys.Home, AltPressed: false},
 }
 
-// escapeSequences holds every multi-byte input sequence that maps to a single key,
-// keyed by its raw bytes. It merges sequences and hexCodes.
-var escapeSequences, escapePrefixes, maxSequenceLen = buildSequenceTables()
+// escapeSequences holds every input sequence that maps to a single key, keyed
+// by its raw bytes. It merges sequences and hexCodes. escapePrefixes holds
+// every proper prefix of these sequences and longestSequence the length of the
+// longest one.
+var escapeSequences, escapePrefixes, longestSequence = buildSequenceTables()
 
 func buildSequenceTables() (map[string]keys.Key, map[string]bool, int) {
 	all := make(map[string]keys.Key, len(sequences)+len(hexCodes))
@@ -203,6 +205,11 @@ func buildSequenceTables() (map[string]keys.Key, map[string]bool, int) {
 	return all, prefixes, longest
 }
 
+// maxCSILen is the length after which a CSI sequence that has not ended is
+// given up. The longest sequences that terminals send, device attributes with
+// many parameters, stay well below it.
+const maxCSILen = 128
+
 var (
 	pasteStart = []byte("\x1b[200~")
 	pasteEnd   = []byte("\x1b[201~")
@@ -221,6 +228,8 @@ const (
 	// tokenPasteStart and tokenPasteEnd are the bracketed paste markers.
 	tokenPasteStart
 	tokenPasteEnd
+	// tokenStringStart is the first two bytes of a control string.
+	tokenStringStart
 
 	// The remaining kinds stand for input that ends in the middle of a token.
 	// Such a token has a length of zero.
@@ -280,7 +289,10 @@ type parser struct {
 	// wait is set by parse.
 	wait wait
 
-	inPaste    bool
+	inPaste bool
+	// inString is set inside a control string. Its content is skipped as it
+	// arrives, so a string of any length takes no memory.
+	inString   bool
 	lastWasCR  bool
 	keys       []keys.Key
 	group      []rune
@@ -310,6 +322,18 @@ func (p *parser) parse(input []byte, mode flush) ([]keys.Key, int) {
 			continue
 		}
 
+		if p.inString {
+			n, ended := skipString(input[pos:], mode)
+			pos += n
+			p.inString = !ended
+
+			if !ended {
+				break
+			}
+
+			continue
+		}
+
 		key, kind, n := nextToken(input[pos:], mode)
 		if n == 0 {
 			switch kind {
@@ -330,8 +354,17 @@ func (p *parser) parse(input []byte, mode flush) ([]keys.Key, int) {
 			p.add(key)
 		case tokenPasteStart:
 			p.inPaste = true
+		case tokenStringStart:
+			p.inString = true
 		default:
 		}
+	}
+
+	// A string that the input cut off is dropped like a cut off sequence.
+	if p.inString && mode == flushNone {
+		p.wait = waitSequence
+	} else {
+		p.inString = false
 	}
 
 	p.flush()
@@ -452,7 +485,7 @@ func nextToken(input []byte, mode flush) (keys.Key, tokenKind, int) {
 
 	// Input that is a token by itself can still be the start of a known
 	// sequence: "\x1bO" is alt+O and starts "\x1bOP", which is F1.
-	if n > 0 && mode == flushNone && escapePrefixes[string(input)] {
+	if n > 0 && mode == flushNone && len(input) < longestSequence && escapePrefixes[string(input)] {
 		if kind == tokenKey {
 			return keys.Key{}, tokenAmbiguous, 0
 		}
@@ -547,18 +580,24 @@ func altKey(b byte) keys.Key {
 // controlSequence parses a CSI sequence: "\x1b[", parameter bytes, intermediate
 // bytes and a final byte. Known sequences were matched before, so a complete
 // sequence here is a paste marker or something to ignore, such as a cursor
-// position report or a device attributes answer. A sequence that is cut off or
-// broken by a byte that cannot be part of it is ignored up to that point,
-// unless it is nothing but its first two bytes: those are alt+[.
+// position report or a device attributes answer. A sequence that is cut off,
+// longer than maxCSILen or broken by a byte that cannot be part of it is ignored
+// up to that point, unless it is nothing but its first two bytes: those are
+// alt+[.
 func controlSequence(input []byte, mode flush) (keys.Key, tokenKind, int) {
+	end := min(len(input), maxCSILen)
 	i := 2
 
-	for i < len(input) && input[i] >= 0x30 && input[i] <= 0x3f {
+	for i < end && input[i] >= 0x30 && input[i] <= 0x3f {
 		i++
 	}
 
-	for i < len(input) && input[i] >= 0x20 && input[i] <= 0x2f {
+	for i < end && input[i] >= 0x20 && input[i] <= 0x2f {
 		i++
+	}
+
+	if i == maxCSILen {
+		return keys.Key{}, tokenIgnored, i
 	}
 
 	if i == len(input) || input[i] < 0x40 || input[i] > 0x7e {
@@ -591,37 +630,67 @@ func cutOff(input []byte, n int, mode flush) (keys.Key, tokenKind, int) {
 	}
 }
 
-// controlString parses an OSC, DCS, SOS, PM or APC string, which terminals use
-// to answer queries such as the OSC 11 background color. A string ends with BEL
-// or with ST ("\x1b\\"). An escape that does not start ST aborts the string. A
-// string that never ends is ignored, unless it is nothing but its first two
-// bytes: those are alt plus the second one.
+// controlString parses the start of an OSC, DCS, SOS, PM or APC string, which
+// terminals use to answer queries such as the OSC 11 background color. The
+// parser skips the rest of the string with skipString. The first two bytes
+// alone, or before something that cannot be inside a string, are alt plus the
+// second byte.
 func controlString(input []byte, mode flush) (keys.Key, tokenKind, int) {
-	for i := 2; i < len(input); i++ {
-		switch input[i] {
-		case internal.KeyBELL:
-			return keys.Key{}, tokenIgnored, i + 1
-		case internal.KeyEscape:
-			switch {
-			case i+1 < len(input) && input[i+1] == '\\':
-				return keys.Key{}, tokenIgnored, i + 2
-			case i+1 == len(input) && mode == flushNone && i == 2:
-				return keys.Key{}, tokenAmbiguous, 0
-			case i+1 == len(input) && mode == flushNone:
-				return keys.Key{}, tokenCutOff, 0
-			default:
-				return cutOff(input, i, flushEOF)
-			}
+	if len(input) == 2 {
+		return cutOff(input, 2, mode)
+	}
+
+	switch next := input[2]; {
+	case next == internal.KeyBELL:
+		return keys.Key{}, tokenStringStart, 2
+	case next == internal.KeyEscape && len(input) == 3 && mode == flushNone:
+		return keys.Key{}, tokenAmbiguous, 0
+	case next == internal.KeyEscape && len(input) > 3 && input[3] == '\\':
+		return keys.Key{}, tokenStringStart, 2
+	case isControl(next):
+		return altKey(input[1]), tokenKey, 2
+	default:
+		return keys.Key{}, tokenStringStart, 2
+	}
+}
+
+// skipString returns the length of the rest of a control string at the start
+// of input, and whether the string ends there. A string ends with BEL or with
+// ST ("\x1b\\"), which belong to it. Any other control character aborts it and
+// is parsed as input, so a string that was cut off cannot swallow Ctrl+C.
+func skipString(input []byte, mode flush) (int, bool) {
+	for i, b := range input {
+		switch {
+		case b == internal.KeyBELL:
+			return i + 1, true
+		case b == internal.KeyEscape && i+1 == len(input):
+			// The next byte tells whether this escape starts ST.
+			return i, mode != flushNone
+		case b == internal.KeyEscape && input[i+1] == '\\':
+			return i + 2, true
+		case isControl(b):
+			return i, true
 		}
 	}
 
-	return cutOff(input, len(input), mode)
+	return len(input), false
+}
+
+// isControl reports whether b is a C0 control character or DEL.
+func isControl(b byte) bool {
+	return b < 0x20 || b == internal.KeyDelete
 }
 
 // matchSequence returns the key for the longest known escape sequence at the
 // start of input.
 func matchSequence(input []byte) (keys.Key, int, bool) {
-	for n := min(len(input), maxSequenceLen); n >= 1; n-- {
+	// Every known sequence starts with an escape, except the backspace that
+	// some terminals send as "\x08".
+	if input[0] != internal.KeyEscape && input[0] != internal.KeyBackspace {
+		return keys.Key{}, 0, false
+	}
+
+	for n := min(len(input), longestSequence); n >= 1; n-- {
 		if key, ok := escapeSequences[string(input[:n])]; ok {
 			return key, n, true
 		}
