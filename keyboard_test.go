@@ -25,7 +25,7 @@ func TestMain(m *testing.M) {
 }
 
 func noTerminal() (terminal, error) {
-	return nil, errNoTerminal
+	return nil, ErrNoTerminal
 }
 
 // fakeTerminal is an in-memory terminal that counts how often it was restored.
@@ -188,6 +188,29 @@ func TestSimulateKeyPressWithoutTerminal(t *testing.T) {
 
 	if want := []keys.Key{rk("x"), {Code: keys.Enter}}; !reflect.DeepEqual(got, want) {
 		t.Errorf("Listen() keys = %v; want %v", got, want)
+	}
+}
+
+func TestListenWithoutTerminal(t *testing.T) {
+	// Outside of a test, nothing can arrive without a terminal.
+	inTest = func() bool { return false }
+
+	t.Cleanup(func() { inTest = testing.Testing })
+
+	called := false
+
+	err := Listen(func(keys.Key) (bool, error) {
+		called = true
+
+		return true, nil
+	})
+	if !errors.Is(err, ErrNoTerminal) || called {
+		t.Errorf("Listen() = %v, callback called: %v; want %v and no call", err, called, ErrNoTerminal)
+	}
+
+	// The failed call must not leave the listener marked as running.
+	if err := ListenContext(t.Context(), collect(new([]keys.Key), keys.Enter)); !errors.Is(err, ErrNoTerminal) {
+		t.Errorf("ListenContext() = %v; want %v", err, ErrNoTerminal)
 	}
 }
 
@@ -407,7 +430,7 @@ func TestListenContextAlreadyDone(t *testing.T) {
 	openTerminal = func() (terminal, error) {
 		t.Error("ListenContext() opened the terminal for a done context")
 
-		return nil, errNoTerminal
+		return nil, ErrNoTerminal
 	}
 
 	t.Cleanup(func() { openTerminal = noTerminal })

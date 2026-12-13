@@ -29,7 +29,7 @@ type unixTerminal struct {
 
 func openSystemTerminal() (terminal, error) {
 	if !term.IsTerminal(unix.Stdin) {
-		return nil, errNoTerminal
+		return nil, ErrNoTerminal
 	}
 
 	// Prefer the controlling terminal, so stdin stays untouched for the program.

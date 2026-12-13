@@ -7,6 +7,7 @@ import (
 	"io"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"atomicgo.dev/keyboard/keys"
@@ -17,8 +18,10 @@ import (
 // read an input at a time.
 var ErrAlreadyListening = errors.New("keyboard: a listener is already running")
 
-// errNoTerminal is returned by openTerminal when stdin is not an interactive terminal.
-var errNoTerminal = errors.New("keyboard: stdin is not a terminal")
+// ErrNoTerminal is returned by Listen and ListenContext when stdin is not an
+// interactive terminal, for example because it is a pipe or a file. Use a
+// Reader to read key presses from such an input.
+var ErrNoTerminal = errors.New("keyboard: stdin is not a terminal")
 
 // errCanceled is returned by terminal.Read after terminal.Cancel was called.
 var errCanceled = errors.New("keyboard: read canceled")
@@ -49,6 +52,10 @@ var (
 
 	// openTerminal is a variable so tests can replace the system terminal.
 	openTerminal = openSystemTerminal
+
+	// inTest reports whether the program is a test binary. It is a variable so
+	// the tests of this package can act as an ordinary program.
+	inTest = testing.Testing
 
 	// terminalInput reads the key presses of every Listen and ListenContext
 	// call. Its input is the terminal that the running call has opened.
@@ -104,8 +111,11 @@ func Listen(onKeyPress func(key keys.Key) (stop bool, err error)) error {
 // that is not typed out as text: it is dropped if its rest does not arrive
 // within a second.
 //
-// Key presses sent with SimulateKeyPress are delivered as well. If stdin is not a
-// terminal, only simulated key presses are delivered.
+// Key presses sent with SimulateKeyPress are delivered as well.
+//
+// If stdin is not a terminal, ListenContext returns ErrNoTerminal at once and
+// leaves the input alone. A test binary is the exception: tests run without a
+// terminal, so there ListenContext waits for simulated key presses.
 //
 // ListenContext returns nil when the callback stops it, the callback's error if
 // it returns one, ctx.Err() when ctx is done, and an error if reading from the
@@ -145,8 +155,8 @@ func ListenContext(ctx context.Context, onKeyPress func(key keys.Key) (stop bool
 			}
 		}()
 
-	case errors.Is(openErr, errNoTerminal):
-		// Without a terminal only simulated key presses can arrive.
+	case errors.Is(openErr, ErrNoTerminal) && inTest():
+		// A test has no terminal and sends its key presses with SimulateKeyPress.
 	default:
 		return openErr
 	}

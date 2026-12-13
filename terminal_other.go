@@ -3,7 +3,7 @@
 package keyboard
 
 // openSystemTerminal reports that raw terminal input is not supported on this
-// platform, so Listen only delivers simulated key presses.
+// platform, so Listen returns ErrNoTerminal.
 func openSystemTerminal() (terminal, error) {
-	return nil, errNoTerminal
+	return nil, ErrNoTerminal
 }

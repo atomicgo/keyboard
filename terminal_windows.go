@@ -51,7 +51,7 @@ type windowsTerminal struct {
 
 func openSystemTerminal() (terminal, error) {
 	if !term.IsTerminal(int(windows.Stdin)) {
-		return nil, errNoTerminal
+		return nil, ErrNoTerminal
 	}
 
 	name, err := windows.UTF16PtrFromString("CONIN$")
