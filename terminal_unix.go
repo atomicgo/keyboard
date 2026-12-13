@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
@@ -19,12 +19,12 @@ import (
 type unixTerminal struct {
 	cancelOnce
 
-	fd       int
-	ownsFD   bool
-	state    *term.State
-	wakeRead *os.File
-	wakeFD   int
-	wake     *os.File
+	fd     int
+	ownsFD bool
+	state  *term.State
+	// wakeRead and wake are the two ends of the wake-up pipe.
+	wakeRead int
+	wake     int
 }
 
 func openSystemTerminal() (terminal, error) {
@@ -49,35 +49,47 @@ func openSystemTerminal() (terminal, error) {
 }
 
 func newUnixTerminal(fd int, ownsFD bool) (*unixTerminal, error) {
-	wakeRead, wake, err := os.Pipe()
+	wakeRead, wake, err := wakePipe()
 	if err != nil {
 		return nil, fmt.Errorf("keyboard: failed to create wake-up pipe: %w", err)
 	}
 
-	err = checkWaitable(fd, int(wakeRead.Fd()))
-	if err != nil {
-		_ = wakeRead.Close()
-		_ = wake.Close()
+	err = checkWaitable(fd, wakeRead)
+	if err == nil {
+		var state *term.State
 
-		return nil, err
+		state, err = makeRaw(fd)
+		if err == nil {
+			return &unixTerminal{fd: fd, ownsFD: ownsFD, state: state, wakeRead: wakeRead, wake: wake}, nil
+		}
+
+		err = fmt.Errorf("keyboard: failed to set raw mode: %w", err)
 	}
 
-	state, err := makeRaw(fd)
-	if err != nil {
-		_ = wakeRead.Close()
-		_ = wake.Close()
+	_ = unix.Close(wakeRead)
+	_ = unix.Close(wake)
 
-		return nil, fmt.Errorf("keyboard: failed to set raw mode: %w", err)
+	return nil, err
+}
+
+// wakePipe returns the read end and the write end of a new pipe. Child
+// processes do not inherit them.
+func wakePipe() (int, int, error) {
+	var fds [2]int
+
+	// The lock keeps a child process from starting between the creation of
+	// the pipe and the flags that close it there.
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+
+	if err := unix.Pipe(fds[:]); err != nil {
+		return 0, 0, err
 	}
 
-	return &unixTerminal{
-		fd:       fd,
-		ownsFD:   ownsFD,
-		state:    state,
-		wakeRead: wakeRead,
-		wakeFD:   int(wakeRead.Fd()),
-		wake:     wake,
-	}, nil
+	unix.CloseOnExec(fds[0])
+	unix.CloseOnExec(fds[1])
+
+	return fds[0], fds[1], nil
 }
 
 // makeRaw switches the terminal to raw mode and returns the mode to restore.
@@ -113,7 +125,7 @@ func (t *unixTerminal) Read(p []byte) (int, error) {
 	for {
 		// The byte that Cancel writes stays in the wake-up pipe, so every wait
 		// after it reports the pipe, also when the terminal has input.
-		ready, err := waitReadable(t.fd, t.wakeFD)
+		ready, err := waitReadable(t.fd, t.wakeRead)
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}
@@ -122,7 +134,7 @@ func (t *unixTerminal) Read(p []byte) (int, error) {
 			return 0, err
 		}
 
-		if ready == t.wakeFD {
+		if ready == t.wakeRead {
 			return 0, errCanceled
 		}
 
@@ -145,7 +157,7 @@ func (t *unixTerminal) Read(p []byte) (int, error) {
 
 func (t *unixTerminal) Cancel() {
 	t.cancel(func() {
-		_, _ = t.wake.Write([]byte{0})
+		_, _ = unix.Write(t.wake, []byte{0})
 	})
 }
 
@@ -156,5 +168,5 @@ func (t *unixTerminal) Close() error {
 		err = errors.Join(err, unix.Close(t.fd))
 	}
 
-	return errors.Join(err, t.wake.Close(), t.wakeRead.Close())
+	return errors.Join(err, unix.Close(t.wake), unix.Close(t.wakeRead))
 }
