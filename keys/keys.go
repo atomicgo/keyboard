@@ -170,6 +170,10 @@ const (
 	F18
 	F19
 	F20
+	Insert
+	CtrlDelete
+	CtrlHome
+	CtrlEnd
 )
 
 var keyNames = map[KeyCode]string{
@@ -253,4 +257,8 @@ var keyNames = map[KeyCode]string{
 	F18:            "f18",
 	F19:            "f19",
 	F20:            "f20",
+	Insert:         "insert",
+	CtrlDelete:     "ctrl+delete",
+	CtrlHome:       "ctrl+home",
+	CtrlEnd:        "ctrl+end",
 }

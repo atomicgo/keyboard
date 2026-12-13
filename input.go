@@ -68,12 +68,23 @@ var sequences = map[string]keys.Key{
 	// Miscellaneous keys
 	"\x1b[Z":      {Code: keys.ShiftTab},
 	"\x1b[27u":    {Code: keys.Escape}, // kitty keyboard protocol
+	"\x1b[2~":     {Code: keys.Insert},
+	"\x1b[2;3~":   {Code: keys.Insert, AltPressed: true},
 	"\x1b[3~":     {Code: keys.Delete},
 	"\x1b[3;3~":   {Code: keys.Delete, AltPressed: true},
+	"\x1b[3;5~":   {Code: keys.CtrlDelete},
+	"\x1b[3;7~":   {Code: keys.CtrlDelete, AltPressed: true},
+	"\x1b[3^":     {Code: keys.CtrlDelete}, // urxvt
 	"\x1b[1~":     {Code: keys.Home},
 	"\x1b[1;3H":   {Code: keys.Home, AltPressed: true},
+	"\x1b[1;5H":   {Code: keys.CtrlHome},
+	"\x1b[1;7H":   {Code: keys.CtrlHome, AltPressed: true},
+	"\x1b[7^":     {Code: keys.CtrlHome}, // urxvt
 	"\x1b[4~":     {Code: keys.End},
 	"\x1b[1;3F":   {Code: keys.End, AltPressed: true},
+	"\x1b[1;5F":   {Code: keys.CtrlEnd},
+	"\x1b[1;7F":   {Code: keys.CtrlEnd, AltPressed: true},
+	"\x1b[8^":     {Code: keys.CtrlEnd}, // urxvt
 	"\x1b[5~":     {Code: keys.PgUp},
 	"\x1b[5;3~":   {Code: keys.PgUp, AltPressed: true},
 	"\x1b[6~":     {Code: keys.PgDown},
@@ -84,6 +95,7 @@ var sequences = map[string]keys.Key{
 	"\x1bOF":      {Code: keys.End},
 	"\x1bOM":      {Code: keys.Enter},  // keypad in application mode
 	"\x1b[P":      {Code: keys.Delete}, // st outside of application keypad mode
+	"\x1b\x1b[2~": {Code: keys.Insert, AltPressed: true},
 	"\x1b\x1b[3~": {Code: keys.Delete, AltPressed: true},
 	"\x1b\x1b[5~": {Code: keys.PgUp, AltPressed: true},
 	"\x1b\x1b[6~": {Code: keys.PgDown, AltPressed: true},

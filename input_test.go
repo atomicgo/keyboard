@@ -506,6 +506,27 @@ func BenchmarkParse(b *testing.B) {
 	}
 }
 
+func TestParseEditingKeys(t *testing.T) {
+	tests := map[string]keys.Key{
+		"\x1b[2~":     {Code: keys.Insert},
+		"\x1b[2;3~":   {Code: keys.Insert, AltPressed: true},
+		"\x1b\x1b[2~": {Code: keys.Insert, AltPressed: true},
+		"\x1b[3;5~":   {Code: keys.CtrlDelete},
+		"\x1b[3^":     {Code: keys.CtrlDelete},
+		"\x1b[3;7~":   {Code: keys.CtrlDelete, AltPressed: true},
+		"\x1b[1;5H":   {Code: keys.CtrlHome},
+		"\x1b[7^":     {Code: keys.CtrlHome},
+		"\x1b[1;7H":   {Code: keys.CtrlHome, AltPressed: true},
+		"\x1b[1;5F":   {Code: keys.CtrlEnd},
+		"\x1b[8^":     {Code: keys.CtrlEnd},
+		"\x1b[1;7F":   {Code: keys.CtrlEnd, AltPressed: true},
+	}
+
+	for input, want := range tests {
+		checkChunkings(t, input, []keys.Key{want})
+	}
+}
+
 func TestKnownSequencesAreUnambiguous(t *testing.T) {
 	for seq := range escapeSequences {
 		for other := range escapeSequences {
@@ -518,13 +539,17 @@ func TestKnownSequencesAreUnambiguous(t *testing.T) {
 
 func TestKeyString(t *testing.T) {
 	tests := map[string]keys.Key{
-		"a":         rk("a"),
-		"alt+a":     alt(rk("a")),
-		"enter":     {Code: keys.Enter},
-		"ctrl+c":    {Code: keys.CtrlC},
-		"alt+up":    alt(keys.Key{Code: keys.Up}),
-		"backspace": {Code: keys.Backspace},
-		"b\rc":      paste("b\rc"),
+		"a":            rk("a"),
+		"alt+a":        alt(rk("a")),
+		"enter":        {Code: keys.Enter},
+		"ctrl+c":       {Code: keys.CtrlC},
+		"alt+up":       alt(keys.Key{Code: keys.Up}),
+		"backspace":    {Code: keys.Backspace},
+		"insert":       {Code: keys.Insert},
+		"ctrl+delete":  {Code: keys.CtrlDelete},
+		"ctrl+home":    {Code: keys.CtrlHome},
+		"alt+ctrl+end": alt(keys.Key{Code: keys.CtrlEnd}),
+		"b\rc":         paste("b\rc"),
 	}
 
 	for want, key := range tests {
