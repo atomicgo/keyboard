@@ -218,6 +218,63 @@ func TestSimulateKeyPressUnsupportedType(t *testing.T) {
 	if err := SimulateKeyPress(3.14); err == nil {
 		t.Error("SimulateKeyPress(3.14) = nil; want an error")
 	}
+
+	if err := SimulateKeyPressContext(t.Context(), 3.14); err == nil {
+		t.Error("SimulateKeyPressContext(3.14) = nil; want an error")
+	}
+}
+
+func TestSimulateKeyPressContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		useTerminal(t, newFakeTerminal())
+
+		// Nothing listens, so the key press is never received.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		if err := SimulateKeyPressContext(ctx, 'a'); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("SimulateKeyPressContext() without a listener = %v; want %v", err, context.DeadlineExceeded)
+		}
+
+		// A listener that stops early receives the first keys only.
+		errs := make(chan error, 1)
+
+		go func() {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+
+			errs <- SimulateKeyPressContext(ctx, "ab", keys.Enter, 'c')
+		}()
+
+		var got []keys.Key
+
+		if err := Listen(collect(&got, keys.Enter)); err != nil {
+			t.Fatalf("Listen() = %v; want nil", err)
+		}
+
+		if want := []keys.Key{rk("a"), rk("b"), {Code: keys.Enter}}; !reflect.DeepEqual(got, want) {
+			t.Errorf("Listen() keys = %v; want %v", got, want)
+		}
+
+		if err := <-errs; !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("SimulateKeyPressContext() after the listener stopped = %v; want %v", err, context.DeadlineExceeded)
+		}
+
+		// All keys are received: no error.
+		go func() {
+			errs <- SimulateKeyPressContext(t.Context(), keys.Key{Code: keys.Up}, keys.Enter)
+		}()
+
+		got = nil
+
+		if err := Listen(collect(&got, keys.Enter)); err != nil {
+			t.Fatalf("Listen() = %v; want nil", err)
+		}
+
+		if err := <-errs; err != nil || len(got) != 2 {
+			t.Errorf("SimulateKeyPressContext() = %v with %d keys received; want nil and 2", err, len(got))
+		}
+	})
 }
 
 func TestListenCanBeCalledRepeatedly(t *testing.T) {

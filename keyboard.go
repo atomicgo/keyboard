@@ -196,6 +196,9 @@ func ListenReaderContext(ctx context.Context, r io.Reader, onKeyPress func(key k
 // and blocks until a running Listen call has received every key press. Runes are
 // delivered like typed ones, so '\r' arrives as keys.Enter and ' ' as keys.Space.
 //
+// SimulateKeyPress is SimulateKeyPressContext with a context that is never done.
+// It blocks forever if no Listen call receives the key presses.
+//
 // Example:
 //
 //	go func() {
@@ -206,25 +209,61 @@ func ListenReaderContext(ctx context.Context, r io.Reader, onKeyPress func(key k
 //		keyboard.SimulateKeyPress('x', keys.Down, 'a') // Simulate key presses for multiple inputs
 //	}()
 func SimulateKeyPress(input ...any) error {
-	for _, in := range input {
-		switch key := in.(type) {
-		case keys.Key:
-			mockChannel <- key
-		case rune:
-			mockChannel <- runeKey(key)
-		case string:
-			for _, r := range key {
-				mockChannel <- runeKey(r)
-			}
+	return SimulateKeyPressContext(context.Background(), input...)
+}
 
-		case keys.KeyCode:
-			mockChannel <- keys.Key{Code: key}
-		default:
-			return fmt.Errorf("keyboard: cannot simulate key press of type %T", in)
+// SimulateKeyPressContext simulates key presses like SimulateKeyPress, and
+// stops when ctx is done.
+//
+// Only Listen and ListenContext receive simulated key presses. A call blocks
+// while no listener runs, and between two listeners. Key presses are handed
+// over one by one, so a listener that stops early leaves the rest waiting for
+// the next listener. SimulateKeyPressContext returns nil once every key press
+// was received, and ctx.Err() if ctx is done first. The key presses that were
+// received until then stay delivered.
+//
+// ListenReader, ListenReaderContext and Reader.Listen never receive simulated
+// key presses. Write the input they read instead.
+func SimulateKeyPressContext(ctx context.Context, input ...any) error {
+	for _, in := range input {
+		pressed, err := simulatedKeys(in)
+		if err != nil {
+			return err
+		}
+
+		for _, key := range pressed {
+			select {
+			case mockChannel <- key:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
 	}
 
 	return nil
+}
+
+// simulatedKeys returns the key presses that an argument of SimulateKeyPress
+// stands for.
+func simulatedKeys(in any) ([]keys.Key, error) {
+	switch key := in.(type) {
+	case keys.Key:
+		return []keys.Key{key}, nil
+	case keys.KeyCode:
+		return []keys.Key{{Code: key}}, nil
+	case rune:
+		return []keys.Key{runeKey(key)}, nil
+	case string:
+		pressed := make([]keys.Key, 0, len(key))
+		for _, r := range key {
+			pressed = append(pressed, runeKey(r))
+		}
+
+		return pressed, nil
+
+	default:
+		return nil, fmt.Errorf("keyboard: cannot simulate key press of type %T", in)
+	}
 }
 
 // cancelOnce is embedded by terminal implementations to make Cancel idempotent.
