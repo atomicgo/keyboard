@@ -1,0 +1,177 @@
+//go:build darwin || linux
+
+package keyboard
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"sync/atomic"
+	"testing"
+
+	"atomicgo.dev/keyboard/keys"
+	"golang.org/x/sys/unix"
+	"golang.org/x/term"
+)
+
+func openTTY(t *testing.T, name string) int {
+	t.Helper()
+
+	tty, err := unix.Open(name, unix.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("opening %s: %v", name, err)
+	}
+
+	t.Cleanup(func() { _ = unix.Close(tty) })
+
+	return tty
+}
+
+func termios(t *testing.T, fd int) *unix.Termios {
+	t.Helper()
+
+	state, err := unix.IoctlGetTermios(fd, termiosGet)
+	if err != nil {
+		t.Fatalf("getting the terminal mode: %v", err)
+	}
+
+	return state
+}
+
+func sameMode(a, b *unix.Termios) bool {
+	return a.Iflag == b.Iflag && a.Oflag == b.Oflag && a.Lflag == b.Lflag && a.Cflag == b.Cflag
+}
+
+func TestUnixTerminal(t *testing.T) {
+	controller, tty := openPTY(t)
+	before := termios(t, tty)
+
+	ut, err := newUnixTerminal(tty, false)
+	if err != nil {
+		t.Fatalf("newUnixTerminal() = %v; want nil", err)
+	}
+
+	if raw := termios(t, tty); raw.Lflag&(unix.ICANON|unix.ECHO|unix.ISIG) != 0 {
+		t.Error("newUnixTerminal() left canonical mode, echo or signals on")
+	}
+
+	// Ctrl+C has to arrive as a byte instead of raising SIGINT.
+	_, err = unix.Write(controller, []byte{0x03})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	buf := make([]byte, 16)
+
+	n, err := ut.Read(buf)
+	if err != nil || n != 1 || buf[0] != 0x03 {
+		t.Errorf("Read() = %q, %v; want %q, nil", buf[:n], err, "\x03")
+	}
+
+	// Cancel has to unblock a pending Read, whether or not it has started yet.
+	readErr := make(chan error, 1)
+
+	go func() {
+		_, err := ut.Read(buf)
+		readErr <- err
+	}()
+
+	ut.Cancel()
+	ut.Cancel()
+
+	if err := <-readErr; !errors.Is(err, errCanceled) {
+		t.Errorf("Read() after Cancel = %v; want %v", err, errCanceled)
+	}
+
+	if err := ut.Close(); err != nil {
+		t.Fatalf("Close() = %v; want nil", err)
+	}
+
+	if !sameMode(before, termios(t, tty)) {
+		t.Error("Close() did not restore the terminal mode")
+	}
+
+	if !term.IsTerminal(tty) {
+		t.Error("Close() closed a file descriptor it does not own")
+	}
+}
+
+// trackedTerminal counts the Read calls that have not returned yet.
+type trackedTerminal struct {
+	terminal
+
+	reading atomic.Int32
+}
+
+func (tt *trackedTerminal) Read(p []byte) (int, error) {
+	tt.reading.Add(1)
+	defer tt.reading.Add(-1)
+
+	return tt.terminal.Read(p)
+}
+
+func TestListenContextPseudoTerminal(t *testing.T) {
+	controller, tty := openPTY(t)
+	before := termios(t, tty)
+
+	var (
+		tracked *trackedTerminal
+		input   string
+	)
+
+	// Input is typed after the switch to raw mode, as a canonical mode terminal
+	// holds it back until a newline.
+	openTerminal = func() (terminal, error) {
+		ut, err := newUnixTerminal(tty, false)
+		if err != nil {
+			return nil, err
+		}
+
+		if _, err := unix.Write(controller, []byte(input)); err != nil {
+			t.Error(err)
+		}
+
+		tracked = &trackedTerminal{terminal: ut}
+
+		return tracked, nil
+	}
+
+	t.Cleanup(func() { openTerminal = noTerminal })
+
+	input = "\x1b[1;5Cq\x1b[?62;22c\x03"
+
+	var got []keys.Key
+
+	if err := Listen(collect(&got, keys.CtrlC)); err != nil {
+		t.Fatalf("Listen() = %v; want nil", err)
+	}
+
+	if want := []keys.Key{{Code: keys.CtrlRight}, rk("q"), {Code: keys.CtrlC}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Listen() keys = %v; want %v", got, want)
+	}
+
+	if !sameMode(before, termios(t, tty)) {
+		t.Error("Listen() did not restore the terminal mode")
+	}
+
+	// Cancel the context while the reader waits for input that never comes.
+	ctx, cancel := context.WithCancel(t.Context())
+	input = "a"
+
+	err := ListenContext(ctx, func(keys.Key) (bool, error) {
+		cancel()
+
+		return false, nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("ListenContext() = %v; want %v", err, context.Canceled)
+	}
+
+	if n := tracked.reading.Load(); n != 0 {
+		t.Errorf("ListenContext() returned with %d reads still blocked", n)
+	}
+
+	if !sameMode(before, termios(t, tty)) {
+		t.Error("ListenContext() did not restore the terminal mode")
+	}
+}

@@ -14,9 +14,8 @@ import (
 
 // unixTerminal reads raw input from a terminal file descriptor.
 //
-// Reads wait in select(2) on the terminal and on a wake-up pipe, so Cancel can
-// interrupt a pending Read without closing the terminal. select is used instead
-// of poll because poll does not support terminal devices on macOS.
+// Reads wait in waitReadable on the terminal and on a wake-up pipe, so Cancel
+// can interrupt a pending Read without closing the terminal.
 type unixTerminal struct {
 	cancelOnce
 
@@ -55,6 +54,14 @@ func newUnixTerminal(fd int, ownsFD bool) (*unixTerminal, error) {
 		return nil, fmt.Errorf("keyboard: failed to create wake-up pipe: %w", err)
 	}
 
+	err = checkWaitable(fd, int(wakeRead.Fd()))
+	if err != nil {
+		_ = wakeRead.Close()
+		_ = wake.Close()
+
+		return nil, err
+	}
+
 	state, err := term.MakeRaw(fd)
 	if err != nil {
 		_ = wakeRead.Close()
@@ -79,13 +86,7 @@ func (t *unixTerminal) Read(p []byte) (int, error) {
 			return 0, errCanceled
 		}
 
-		var readSet unix.FdSet
-
-		readSet.Zero()
-		readSet.Set(t.fd)
-		readSet.Set(t.wakeFD)
-
-		_, err := unix.Select(max(t.fd, t.wakeFD)+1, &readSet, nil, nil, nil)
+		ready, err := waitReadable(t.fd, t.wakeFD)
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}
@@ -94,12 +95,8 @@ func (t *unixTerminal) Read(p []byte) (int, error) {
 			return 0, err
 		}
 
-		if readSet.IsSet(t.wakeFD) {
+		if ready == t.wakeFD {
 			return 0, errCanceled
-		}
-
-		if !readSet.IsSet(t.fd) {
-			continue
 		}
 
 		n, err := unix.Read(t.fd, p)
