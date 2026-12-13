@@ -381,6 +381,51 @@ func TestParseControlStrings(t *testing.T) {
 	}
 }
 
+func TestParseSingleShift(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  []keys.Key
+	}{
+		{"known", "\x1bOPa", []keys.Key{{Code: keys.F1}, rk("a")}},
+		{"keypad enter", "\x1bOMa", []keys.Key{{Code: keys.Enter}, rk("a")}},
+		{"unknown", "\x1bOxa", []keys.Key{rk("a")}},
+		{"unknown with a modifier", "\x1bO5Aa", []keys.Key{rk("a")}},
+		{"cut off after a modifier", "\x1bO5", nil},
+		{"alt+O at the end", "\x1bO", []keys.Key{alt(rk("O"))}},
+		{"alt+O before a control character", "\x1bO\ra", []keys.Key{alt(rk("O")), {Code: keys.Enter}, rk("a")}},
+		{"alt+O before a rune", "\x1bOä", []keys.Key{alt(rk("O")), rk("ä")}},
+		{"alt+alt+O", "\x1b\x1bO", []keys.Key{alt(rk("O"))}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			checkChunkings(t, tt.input, tt.want)
+		})
+	}
+}
+
+func TestParseDropsX10MouseReports(t *testing.T) {
+	tests := map[string][]keys.Key{
+		"\x1b[M !!":           nil,
+		"a\x1b[M !!b":         {rk("a"), rk("b")},
+		"\x1b[M\x20\xff\xf0b": {rk("b")},
+		"\x1b[M#\x1b[A\x1b[A": {{Code: keys.Up}, {Code: keys.Up}},
+		"\x1b[M !":            nil,
+	}
+
+	for input, want := range tests {
+		checkChunkings(t, input, want)
+	}
+
+	// A report that is complete does not wait for more input.
+	var p parser
+
+	if got, n := p.parse([]byte("\x1b[M !!"), flushNone); len(got) != 0 || n != 6 {
+		t.Errorf("parse(%q, flushNone) = %v, %d; want no keys, 6", "\x1b[M !!", got, n)
+	}
+}
+
 func TestParseLongControlSequence(t *testing.T) {
 	// A sequence is given up after maxCSILen bytes, and what follows is
 	// input again.

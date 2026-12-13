@@ -82,6 +82,7 @@ var sequences = map[string]keys.Key{
 	"\x1b[8~":     {Code: keys.End},
 	"\x1bOH":      {Code: keys.Home},
 	"\x1bOF":      {Code: keys.End},
+	"\x1bOM":      {Code: keys.Enter},  // keypad in application mode
 	"\x1b[P":      {Code: keys.Delete}, // st outside of application keypad mode
 	"\x1b\x1b[3~": {Code: keys.Delete, AltPressed: true},
 	"\x1b\x1b[5~": {Code: keys.PgUp, AltPressed: true},
@@ -213,6 +214,9 @@ const maxCSILen = 128
 var (
 	pasteStart = []byte("\x1b[200~")
 	pasteEnd   = []byte("\x1b[201~")
+
+	// mouseReport starts an X10 mouse report.
+	mouseReport = []byte("\x1b[M")
 )
 
 // tokenKind says what a token at the start of the input is.
@@ -509,6 +513,8 @@ func escapeToken(input []byte, mode flush) (keys.Key, tokenKind, int) {
 	switch input[1] {
 	case '[':
 		return controlSequence(input, mode)
+	case 'O':
+		return singleShift(input, mode)
 	case ']', 'P', 'X', '^', '_':
 		return controlString(input, mode)
 	case internal.KeyEscape:
@@ -609,9 +615,54 @@ func controlSequence(input []byte, mode flush) (keys.Key, tokenKind, int) {
 		return keys.Key{}, tokenPasteStart, len(seq)
 	case bytes.Equal(seq, pasteEnd):
 		return keys.Key{}, tokenPasteEnd, len(seq)
+	case bytes.Equal(seq, mouseReport):
+		return mouseReportArgs(input, mode)
 	default:
 		return keys.Key{}, tokenIgnored, len(seq)
 	}
+}
+
+// mouseReportArgs parses the rest of an X10 mouse report: three bytes for the
+// button, the column and the row follow "\x1b[M". Each is a value plus 32, so
+// a control character is not part of the report.
+func mouseReportArgs(input []byte, mode flush) (keys.Key, tokenKind, int) {
+	const end = len("\x1b[M") + 3
+
+	i := len(mouseReport)
+
+	for i < min(len(input), end) && !isControl(input[i]) {
+		i++
+	}
+
+	if i == end {
+		return keys.Key{}, tokenIgnored, i
+	}
+
+	return cutOff(input, i, mode)
+}
+
+// singleShift parses an SS3 sequence, which function keys and the keypad in
+// application mode send: "\x1bO", sometimes a modifier as parameter bytes, and
+// a final byte. Known sequences were matched before, so a complete sequence
+// here is ignored. A sequence that is cut off or broken is handled as in
+// controlSequence, where its first two bytes alone are alt+O.
+func singleShift(input []byte, mode flush) (keys.Key, tokenKind, int) {
+	end := min(len(input), maxCSILen)
+	i := 2
+
+	for i < end && input[i] >= 0x30 && input[i] <= 0x3f {
+		i++
+	}
+
+	if i == maxCSILen {
+		return keys.Key{}, tokenIgnored, i
+	}
+
+	if i == len(input) || input[i] < 0x40 || input[i] > 0x7e {
+		return cutOff(input, i, mode)
+	}
+
+	return keys.Key{}, tokenIgnored, i + 1
 }
 
 // cutOff returns the token for an escape sequence that does not continue at
