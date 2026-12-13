@@ -195,9 +195,8 @@ func ListenContext(ctx context.Context, onKeyPress func(key keys.Key) (stop bool
 ```
 ListenContext calls onKeyPress for every key pressed in the terminal until
 onKeyPress stops it or returns an error, or ctx is done. The terminal is in raw
-mode while it runs and is restored before it returns. Raw mode also turns off
-output processing on Unix: write `"\r\n"` instead of `"\n"` to start a new line
-while it runs.
+mode while it runs and is restored before it returns. Only input is raw: output
+is processed as before, so `"\n"` still starts a new line.
 
 #### func  ListenReader
 

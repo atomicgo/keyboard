@@ -36,5 +36,3 @@ func openPTY(t *testing.T) (int, int) {
 
 	return controller, openTTY(t, string(name[:bytes.IndexByte(name[:], 0)]))
 }
-
-const termiosGet = unix.TIOCGETA

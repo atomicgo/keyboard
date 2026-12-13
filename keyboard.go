@@ -78,10 +78,10 @@ func Listen(onKeyPress func(key keys.Key) (stop bool, err error)) error {
 //
 // The terminal is switched to raw mode while ListenContext runs, so Ctrl+C is
 // delivered to the callback as keys.CtrlC instead of interrupting the program.
-// Raw mode also turns off output processing on Unix: write "\r\n" instead of
-// "\n" to start a new line while ListenContext runs. The previous terminal mode
-// is always restored before ListenContext returns, including when ctx is done,
-// the callback returns an error, or it panics.
+// Only input is raw: output is processed as before, so "\n" still starts a new
+// line. The previous terminal mode is always restored before ListenContext
+// returns, including when ctx is done, the callback returns an error, or it
+// panics.
 //
 // Terminal answers that arrive on the input, such as cursor position reports,
 // device attributes and OSC replies, are dropped instead of being delivered as

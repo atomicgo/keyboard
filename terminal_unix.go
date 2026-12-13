@@ -62,7 +62,7 @@ func newUnixTerminal(fd int, ownsFD bool) (*unixTerminal, error) {
 		return nil, err
 	}
 
-	state, err := term.MakeRaw(fd)
+	state, err := makeRaw(fd)
 	if err != nil {
 		_ = wakeRead.Close()
 		_ = wake.Close()
@@ -78,6 +78,35 @@ func newUnixTerminal(fd int, ownsFD bool) (*unixTerminal, error) {
 		wakeFD:   int(wakeRead.Fd()),
 		wake:     wake,
 	}, nil
+}
+
+// makeRaw switches the terminal to raw mode and returns the mode to restore.
+// Only input is made raw. The output flags stay as they are, so a "\n" that
+// the program prints still moves the cursor to the start of the next line.
+func makeRaw(fd int) (*term.State, error) {
+	before, err := unix.IoctlGetTermios(fd, termiosGet)
+	if err != nil {
+		return nil, err
+	}
+
+	state, err := term.MakeRaw(fd)
+	if err != nil {
+		return nil, err
+	}
+
+	raw, err := unix.IoctlGetTermios(fd, termiosGet)
+	if err == nil {
+		raw.Oflag = before.Oflag
+		err = unix.IoctlSetTermios(fd, termiosSet, raw)
+	}
+
+	if err != nil {
+		_ = term.Restore(fd, state)
+
+		return nil, err
+	}
+
+	return state, nil
 }
 
 func (t *unixTerminal) Read(p []byte) (int, error) {

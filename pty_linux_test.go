@@ -30,5 +30,3 @@ func openPTY(t *testing.T) (int, int) {
 
 	return controller, openTTY(t, "/dev/pts/"+strconv.Itoa(number))
 }
-
-const termiosGet = unix.TCGETS

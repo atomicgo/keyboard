@@ -60,8 +60,18 @@ func TestUnixTerminal(t *testing.T) {
 		t.Fatalf("newUnixTerminal() = %v; want nil", err)
 	}
 
-	if raw := termios(t, tty); raw.Lflag&(unix.ICANON|unix.ECHO|unix.ISIG) != 0 {
+	raw := termios(t, tty)
+	if raw.Lflag&(unix.ICANON|unix.ECHO|unix.ISIG) != 0 {
 		t.Error("newUnixTerminal() left canonical mode, echo or signals on")
+	}
+
+	// Programs print "\n" while they listen and expect it to start a new line.
+	if before.Oflag&unix.OPOST == 0 {
+		t.Fatal("the pseudo terminal starts without output processing")
+	}
+
+	if raw.Oflag != before.Oflag {
+		t.Errorf("newUnixTerminal() changed the output flags from %#x to %#x", before.Oflag, raw.Oflag)
 	}
 
 	// Ctrl+C has to arrive as a byte instead of raising SIGINT.
