@@ -94,8 +94,8 @@ func Listen(onKeyPress func(key keys.Key) (stop bool, err error)) error {
 //
 // Terminal answers that arrive on the input, such as cursor position reports,
 // device attributes and OSC replies, are dropped instead of being delivered as
-// key presses. Text pasted while bracketed paste mode is on is delivered with
-// keys.Key.Paste set.
+// key presses. Text pasted while bracketed paste mode is on is delivered as one
+// key with keys.Key.Paste set.
 //
 // An Escape key press is delivered 50 milliseconds after it arrives, unless
 // more input follows it in that time: an escape also starts the sequences that

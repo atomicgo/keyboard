@@ -229,7 +229,7 @@ func TestListenKeepsInputBetweenListeners(t *testing.T) {
 			"paste that has not ended",
 			[]string{"y\r\x1b[200~a", "b\x1b[201~c\r"},
 			[]keys.Key{rk("y"), enter},
-			[]keys.Key{pasted(rk("a")), pasted(rk("b")), rk("c"), enter},
+			[]keys.Key{paste("ab"), rk("c"), enter},
 		},
 	}
 
@@ -285,4 +285,20 @@ func TestListenKeepsInputReadWhileStopping(t *testing.T) {
 			t.Errorf("Listen() keys = %v; want %v", got, want)
 		}
 	})
+}
+
+func TestReaderDeliversPasteThatNeverEnds(t *testing.T) {
+	// The input ends inside a paste, and the read that reports the end
+	// carries no more text.
+	r := NewReader(&chunkReader{chunks: []string{"\x1b[200~ab"}})
+
+	var got []keys.Key
+
+	if err := r.Listen(t.Context(), collect(&got, keys.Enter)); !errors.Is(err, io.EOF) {
+		t.Fatalf("Listen() = %v; want io.EOF", err)
+	}
+
+	if want := []keys.Key{paste("ab")}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Listen() keys = %v; want %v", got, want)
+	}
 }

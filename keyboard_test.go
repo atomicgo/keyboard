@@ -285,7 +285,7 @@ func TestListenDeliversTerminalInput(t *testing.T) {
 		}
 
 		want := []keys.Key{
-			{Code: keys.Up}, rk("ab"), {Code: keys.CtrlRight}, {Code: keys.Down}, rk("ä"), pasted(rk("y")), {Code: keys.CtrlC},
+			{Code: keys.Up}, rk("ab"), {Code: keys.CtrlRight}, {Code: keys.Down}, rk("ä"), paste("y"), {Code: keys.CtrlC},
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("Listen() keys = %v; want %v", got, want)
@@ -478,7 +478,7 @@ func TestListenReader(t *testing.T) {
 		{"ctrl+c", "\x03", []keys.Key{{Code: keys.CtrlC}}},
 		{"invalid utf-8 is skipped", "a\xffb\r", []keys.Key{rk("a"), rk("b"), {Code: keys.Enter}}},
 		{"terminal answers are dropped", "a\x1b[3;1R\x1b]11;rgb:0/0/0\x07b", []keys.Key{rk("a"), rk("b")}},
-		{"paste", "\x1b[200~y\r\x1b[201~", []keys.Key{pasted(rk("y")), pasted(keys.Key{Code: keys.Enter})}},
+		{"paste", "\x1b[200~y\r\x1b[201~", []keys.Key{paste("y\r")}},
 	}
 
 	for _, tt := range tests {

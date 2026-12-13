@@ -9,11 +9,21 @@ type Key struct {
 	Runes      []rune // Runes that the key produced. Most key pressed produce one single rune.
 	AltPressed bool   // True when alt is pressed while the key is typed.
 
-	// Paste is true when the key is part of text that the terminal delivered as
-	// a bracketed paste. It lets a program tell typed input from pasted input,
-	// for example to ignore a pasted "y" in a yes/no question. Terminals only
-	// mark pastes after the program turns on bracketed paste mode by writing
-	// "\x1b[?2004h"; "\x1b[?2004l" turns it off.
+	// Paste is true when the key holds text that the terminal delivered as a
+	// bracketed paste. It lets a program tell typed input from pasted input,
+	// for example to ignore a pasted "y" in a yes/no question.
+	//
+	// A paste arrives as one key. Its Code is RuneKey, and its Runes are the
+	// whole text as it was pasted, including control characters such as '\r'
+	// or '\n' for a line break and '\t' for a tab. A pasted line break is
+	// therefore never delivered as Enter, and no pasted character arrives as
+	// the control key it stands for. A paste of more than one mebibyte arrives
+	// as several such keys.
+	//
+	// Terminals only mark pastes after the program turns on bracketed paste
+	// mode by writing "\x1b[?2004h"; "\x1b[?2004l" turns it off. Without it,
+	// pasted text arrives like typed text, with Paste unset and its line
+	// breaks as Enter.
 	Paste bool
 }
 

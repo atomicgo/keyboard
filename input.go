@@ -206,6 +206,11 @@ func buildSequenceTables() (map[string]keys.Key, map[string]bool, int) {
 	return all, prefixes, longest
 }
 
+// maxPasteLen is the number of bytes of pasted text that one key holds. A
+// longer paste arrives as several keys, so a paste that never ends cannot take
+// all memory and deliver nothing.
+const maxPasteLen = 1 << 20
+
 // maxCSILen is the length after which a CSI sequence that has not ended is
 // given up. The longest sequences that terminals send, device attributes with
 // many parameters, stay well below it.
@@ -294,13 +299,14 @@ type parser struct {
 	wait wait
 
 	inPaste bool
+	// paste collects the text of a bracketed paste until its end marker arrives.
+	paste []byte
 	// inString is set inside a control string. Its content is skipped as it
 	// arrives, so a string of any length takes no memory.
-	inString   bool
-	lastWasCR  bool
-	keys       []keys.Key
-	group      []rune
-	groupPaste bool
+	inString  bool
+	lastWasCR bool
+	keys      []keys.Key
+	group     []rune
 }
 
 // parse returns the key presses in input and the number of bytes it consumed.
@@ -364,6 +370,12 @@ func (p *parser) parse(input []byte, mode flush) ([]keys.Key, int) {
 		}
 	}
 
+	// The end of the input ends a paste, also when no input was left to parse.
+	if p.inPaste && mode == flushEOF {
+		p.addPaste(true)
+		p.inPaste = false
+	}
+
 	// A string that the input cut off is dropped like a cut off sequence.
 	if p.inString && mode == flushNone {
 		p.wait = waitSequence
@@ -377,52 +389,83 @@ func (p *parser) parse(input []byte, mode flush) ([]keys.Key, int) {
 }
 
 // pasted consumes text inside a bracketed paste up to and including the end
-// marker. Every key it adds is flagged as pasted.
+// marker, and returns the number of bytes it consumed. The text is collected
+// and added as one key when the paste ends.
 func (p *parser) pasted(input []byte, atEOF bool) int {
-	text := input
-	end := bytes.Index(input, pasteEnd)
+	text, ended := input, atEOF
+	n := len(input)
 
-	switch {
-	case end >= 0:
-		text = input[:end]
-	case !atEOF:
+	if end := bytes.Index(input, pasteEnd); end >= 0 {
+		text, ended = input[:end], true
+		n = end + len(pasteEnd)
+	} else if !atEOF {
 		// Keep back a possible start of the end marker.
 		for i := max(0, len(input)-len(pasteEnd)+1); i < len(input); i++ {
 			if bytes.HasPrefix(pasteEnd, input[i:]) {
 				text = input[:i]
+				n = i
 
 				break
 			}
 		}
 	}
 
-	pos := 0
+	for len(text) > 0 {
+		take := min(len(text), maxPasteLen-len(p.paste))
+		p.paste = append(p.paste, text[:take]...)
+		text = text[take:]
 
-	for pos < len(text) {
-		rest := text[pos:]
-		if !atEOF && end < 0 && !utf8.FullRune(rest) {
-			break
+		if len(p.paste) == maxPasteLen {
+			p.addPaste(false)
 		}
-
-		r, size := utf8.DecodeRune(rest)
-		pos += size
-
-		if r == utf8.RuneError && size <= 1 {
-			continue
-		}
-
-		key := runeKey(r)
-		key.Paste = true
-		p.add(key)
 	}
 
-	if end >= 0 && pos == len(text) {
+	if ended {
+		p.addPaste(true)
 		p.inPaste = false
-
-		return pos + len(pasteEnd)
 	}
 
-	return pos
+	return n
+}
+
+// addPaste adds the collected text of a paste as one key. Unless the paste
+// has ended, the start of a rune at the end of the text stays collected,
+// because the rest of the rune follows.
+func (p *parser) addPaste(ended bool) {
+	text := p.paste
+	p.paste = nil
+
+	if !ended {
+		for i := len(text) - 1; i >= max(0, len(text)-utf8.UTFMax+1); i-- {
+			if utf8.RuneStart(text[i]) {
+				if !utf8.FullRune(text[i:]) {
+					p.paste = append(p.paste, text[i:]...)
+					text = text[:i]
+				}
+
+				break
+			}
+		}
+	}
+
+	runes := make([]rune, 0, len(text))
+
+	for len(text) > 0 {
+		r, size := utf8.DecodeRune(text)
+		text = text[size:]
+
+		if r != utf8.RuneError || size > 1 {
+			runes = append(runes, r)
+		}
+	}
+
+	if len(runes) == 0 {
+		return
+	}
+
+	p.flush()
+	p.keys = append(p.keys, keys.Key{Code: keys.RuneKey, Runes: runes, Paste: true})
+	p.lastWasCR = false
 }
 
 // add appends a key to the result, grouping runes if the parser does that.
@@ -444,12 +487,7 @@ func (p *parser) add(key keys.Key) {
 
 	groupable := (key.Code == keys.RuneKey || key.Code == keys.Space) && !key.AltPressed
 	if p.groupRunes && groupable {
-		if len(p.group) > 0 && p.groupPaste != key.Paste {
-			p.flush()
-		}
-
 		p.group = append(p.group, key.Runes...)
-		p.groupPaste = key.Paste
 
 		return
 	}
@@ -464,7 +502,7 @@ func (p *parser) flush() {
 		return
 	}
 
-	key := keys.Key{Code: keys.RuneKey, Runes: p.group, Paste: p.groupPaste}
+	key := keys.Key{Code: keys.RuneKey, Runes: p.group}
 	if len(p.group) == 1 && p.group[0] == ' ' {
 		key.Code = keys.Space
 	}

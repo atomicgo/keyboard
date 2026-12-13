@@ -21,10 +21,9 @@ func alt(key keys.Key) keys.Key {
 	return key
 }
 
-func pasted(key keys.Key) keys.Key {
-	key.Paste = true
-
-	return key
+// paste returns the key that a bracketed paste of text arrives as.
+func paste(text string) keys.Key {
+	return keys.Key{Code: keys.RuneKey, Runes: []rune(text), Paste: true}
 }
 
 var space = keys.Key{Code: keys.Space, Runes: []rune{' '}}
@@ -179,30 +178,79 @@ func TestParseBracketedPaste(t *testing.T) {
 		input string
 		want  []keys.Key
 	}{
-		{
-			"text",
-			"x\x1b[200~y\rz\x1b[201~w",
-			[]keys.Key{rk("x"), pasted(rk("y")), pasted(keys.Key{Code: keys.Enter}), pasted(rk("z")), rk("w")},
-		},
-		{
-			"escape sequences are text",
-			"\x1b[200~\x1b[Aä\x1b[201~",
-			[]keys.Key{pasted(keys.Key{Code: keys.Escape}), pasted(rk("[")), pasted(rk("A")), pasted(rk("ä"))},
-		},
-		{
-			"partial end marker is text",
-			"\x1b[200~\x1b[201\x1b[201~",
-			[]keys.Key{
-				pasted(keys.Key{Code: keys.Escape}), pasted(rk("[")), pasted(rk("2")), pasted(rk("0")), pasted(rk("1")),
-			},
-		},
+		{"text", "x\x1b[200~yz\x1b[201~w", []keys.Key{rk("x"), paste("yz"), rk("w")}},
+		{"control characters are text", "\x1b[200~a\x03\r\n\tb\x1b[201~\r", []keys.Key{paste("a\x03\r\n\tb"), {Code: keys.Enter}}},
+		{"escape sequences are text", "\x1b[200~\x1b[Aä\x1b]0;x\x07\x1b[201~", []keys.Key{paste("\x1b[Aä\x1b]0;x\x07")}},
+		{"partial end marker is text", "\x1b[200~\x1b[201\x1b[201~", []keys.Key{paste("\x1b[201")}},
+		{"start marker is text", "\x1b[200~\x1b[200~x\x1b[201~y", []keys.Key{paste("\x1b[200~x"), rk("y")}},
+		{"a space", "\x1b[200~ \x1b[201~", []keys.Key{paste(" ")}},
+		{"invalid UTF-8 is skipped", "\x1b[200~a\xffb\xc3\x1b[201~", []keys.Key{paste("ab")}},
 		{"empty", "\x1b[200~\x1b[201~\r", []keys.Key{{Code: keys.Enter}}},
-		{"unterminated", "\x1b[200~ab", []keys.Key{pasted(rk("a")), pasted(rk("b"))}},
+		{"two pastes", "\x1b[200~a\x1b[201~\x1b[200~b\x1b[201~", []keys.Key{paste("a"), paste("b")}},
+		{"unterminated", "\x1b[200~ab", []keys.Key{paste("ab")}},
+		{"unterminated with a partial end marker", "\x1b[200~ab\x1b[20", []keys.Key{paste("ab\x1b[20")}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			checkChunkings(t, tt.input, tt.want)
+
+			for name, chunks := range chunkings(tt.input, 7) {
+				got := parseChunks(&parser{groupRunes: true, lineInput: true}, chunks)
+				if !reflect.DeepEqual(got, tt.want) {
+					t.Errorf("parse(%q split %s) with grouping = %v; want %v", tt.input, name, got, tt.want)
+				}
+			}
+		})
+	}
+}
+
+func TestParseLongPaste(t *testing.T) {
+	// A paste longer than maxPasteLen arrives in pieces of that size at most,
+	// and no rune is lost where it is split.
+	tests := map[string]string{
+		"ASCII":            strings.Repeat("a", maxPasteLen+10),
+		"two byte runes":   "a" + strings.Repeat("ä", maxPasteLen/2+10),
+		"four byte runes":  "ab" + strings.Repeat("😀", maxPasteLen/4+10),
+		"never ended":      strings.Repeat("a", maxPasteLen+10) + "\x00",
+		"several pieces":   strings.Repeat("abc", maxPasteLen),
+		"exactly one":      strings.Repeat("a", maxPasteLen),
+		"invalid at split": strings.Repeat("a", maxPasteLen-1) + "\xc3(",
+	}
+
+	for name, text := range tests {
+		t.Run(name, func(t *testing.T) {
+			input := "\x1b[200~" + text + "\x1b[201~"
+			if strings.HasSuffix(text, "\x00") {
+				input = "\x1b[200~" + text
+			}
+
+			for _, size := range []int{readBufferSize, 4099, len(input)} {
+				var p parser
+
+				got, _ := feed(&p, []byte(input), size)
+				more, _ := p.parse(nil, flushEOF)
+				got = append(got, more...)
+
+				var joined []rune
+
+				for _, key := range got {
+					if key.Code != keys.RuneKey || !key.Paste || len(string(key.Runes)) > maxPasteLen {
+						t.Fatalf("parse() in reads of %d returned a key with code %v, paste %v and %d bytes", size, key.Code, key.Paste, len(string(key.Runes)))
+					}
+
+					joined = append(joined, key.Runes...)
+				}
+
+				want := strings.ToValidUTF8(text, "")
+				if string(joined) != want {
+					t.Errorf("parse() in reads of %d returned %d runes in %d keys; want %d runes", size, len(joined), len(got), len([]rune(want)))
+				}
+
+				if pieces := (len(text) + maxPasteLen - 1) / maxPasteLen; len(got) != pieces {
+					t.Errorf("parse() in reads of %d returned %d keys; want %d", size, len(got), pieces)
+				}
+			}
 		})
 	}
 }
@@ -214,7 +262,7 @@ func TestParseGroupsRunes(t *testing.T) {
 	}{
 		{"hello world\x1b[A ", []keys.Key{rk("hello world"), {Code: keys.Up}, space}},
 		{"a\x1bbc", []keys.Key{rk("a"), alt(rk("b")), rk("c")}},
-		{"a\x1b[200~bc\x1b[201~d", []keys.Key{rk("a"), pasted(rk("bc")), rk("d")}},
+		{"a\x1b[200~bc\x1b[201~d", []keys.Key{rk("a"), paste("bc"), rk("d")}},
 		{" ", []keys.Key{space}},
 	}
 
@@ -230,8 +278,10 @@ func TestParseGroupsRunes(t *testing.T) {
 
 func TestParseLineInput(t *testing.T) {
 	enter := keys.Key{Code: keys.Enter}
-	input := "a\r\nb\nc\r\rd\x1b[200~\r\n\x1b[201~"
-	want := []keys.Key{rk("a"), enter, rk("b"), enter, rk("c"), enter, enter, rk("d"), pasted(enter)}
+	// A paste keeps its line breaks as they are, and the line feed after a
+	// paste that ends in a carriage return is a line break of its own.
+	input := "a\r\nb\nc\r\rd\x1b[200~\r\n\x1b[201~e\x1b[200~\r\x1b[201~\n"
+	want := []keys.Key{rk("a"), enter, rk("b"), enter, rk("c"), enter, enter, rk("d"), paste("\r\n"), rk("e"), paste("\r"), enter}
 
 	for name, chunks := range chunkings(input, 1) {
 		got := parseChunks(&parser{lineInput: true}, chunks)
@@ -281,9 +331,8 @@ func TestParseFlush(t *testing.T) {
 		{"\xc3", waitNone, nil, 1, nil},
 		{"\xf0\x9f\x98", waitNone, nil, 3, nil},
 		{"\x1b\xc3", waitNone, nil, 2, []keys.Key{escape}},
-		{"\x1b[200~ab\x1b[20", waitNone, []keys.Key{pasted(rk("a")), pasted(rk("b"))}, 4, []keys.Key{
-			pasted(rk("a")), pasted(rk("b")), pasted(escape), pasted(rk("[")), pasted(rk("2")), pasted(rk("0")),
-		}},
+		{"\x1b[200~ab\x1b[20", waitNone, nil, 4, []keys.Key{paste("ab\x1b[20")}},
+		{"\x1b[200~ab\xc3", waitNone, nil, 0, []keys.Key{paste("ab")}},
 	}
 
 	for _, tt := range tests {
@@ -475,7 +524,7 @@ func TestKeyString(t *testing.T) {
 		"ctrl+c":    {Code: keys.CtrlC},
 		"alt+up":    alt(keys.Key{Code: keys.Up}),
 		"backspace": {Code: keys.Backspace},
-		"b":         pasted(rk("b")),
+		"b\rc":      paste("b\rc"),
 	}
 
 	for want, key := range tests {

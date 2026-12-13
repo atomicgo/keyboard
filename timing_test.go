@@ -78,7 +78,7 @@ func TestListenTimeouts(t *testing.T) {
 		{
 			"paste end marker completed after a pause",
 			[]step{{0, "\x1b[200~abc\x1b[20"}, {long, "1~"}, {0, "typed"}},
-			[]keys.Key{pasted(rk("abc")), rk("typed")},
+			[]keys.Key{paste("abc"), rk("typed")},
 		},
 	}
 
