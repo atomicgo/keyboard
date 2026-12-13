@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -24,8 +23,7 @@ func ExampleListen_simple() {
 }
 
 func ExampleListen_advanced() {
-	// Stop keyboard listener on Escape key press or CTRL+C.
-	// Exit application on "q" key press.
+	// Stop keyboard listener on Escape key press, on CTRL+C or on "q".
 	// Print every rune key press.
 	// Print every other key press.
 	Listen(func(key keys.Key) (stop bool, err error) {
@@ -35,7 +33,8 @@ func ExampleListen_advanced() {
 		case keys.RuneKey: // Check if key is a rune key (a, b, c, 1, 2, 3, ...)
 			if key.String() == "q" { // Check if key is "q"
 				fmt.Println("\rQuitting application")
-				os.Exit(0) // Exit application
+
+				return true, nil
 			}
 
 			fmt.Printf("\rYou pressed the rune key: %s\n", key)
@@ -84,12 +83,12 @@ func ExampleSimulateKeyPress() {
 		SimulateKeyPress('x')                 // Simulate key press for a single rune
 		SimulateKeyPress('x', keys.Down, 'a') // Simulate key presses for multiple inputs
 
-		SimulateKeyPress(keys.Escape) // Simulate key press for Escape, which quits the program
+		SimulateKeyPress(keys.Escape) // Simulate key press for Escape, which stops the listener
 	}()
 
 	Listen(func(key keys.Key) (stop bool, err error) {
 		if key.Code == keys.Escape || key.Code == keys.CtrlC {
-			os.Exit(0) // Exit program on Escape
+			return true, nil // Stop listener on Escape
 		}
 
 		fmt.Println("\r" + key.String()) // Print every key press

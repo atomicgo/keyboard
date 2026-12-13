@@ -99,10 +99,21 @@ func Listen(onKeyPress func(key keys.Key) (stop bool, err error)) error {
 // returns, including when ctx is done, the callback returns an error, or it
 // panics.
 //
+// The mode is not restored if the program ends while ListenContext runs, which
+// leaves the shell without echo. Do not call os.Exit in the callback. SIGTERM
+// and SIGHUP end the program as well: catch them, for example with
+// signal.NotifyContext, and cancel ctx.
+//
 // Terminal answers that arrive on the input, such as cursor position reports,
 // device attributes and OSC replies, are dropped instead of being delivered as
-// key presses. Text pasted while bracketed paste mode is on is delivered as one
-// key with keys.Key.Paste set.
+// key presses. A listener cannot receive them, so a program that queries the
+// terminal reads the answer before it listens. The cursor position report for
+// row 1 looks like a function key: "\x1b[1;2R" is delivered as keys.F15 and
+// "\x1b[1;3R" as Alt+F3. Query the position with "\x1b[?6n", whose answer
+// matches no key.
+//
+// Text pasted while bracketed paste mode is on is delivered as one key with
+// keys.Key.Paste set.
 //
 // An Escape key press is delivered 50 milliseconds after it arrives, unless
 // more input follows it in that time: an escape also starts the sequences that
