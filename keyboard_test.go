@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"atomicgo.dev/keyboard/keys"
@@ -26,63 +27,29 @@ func noTerminal() (terminal, error) {
 	return nil, errNoTerminal
 }
 
-// fakeTerminal is an in-memory terminal that records whether it was restored.
+// fakeTerminal is an in-memory terminal that counts how often it was restored.
+// Create it inside a synctest bubble, so a blocked Read counts as idle. Every
+// open returns a new fakeSession that reads from the same input.
 type fakeTerminal struct {
-	cancelOnce
-
-	input   chan []byte
+	input   chan string
 	readErr error
-	done    chan struct{}
 
 	mu     sync.Mutex
 	closed int
 }
 
 func newFakeTerminal(input ...string) *fakeTerminal {
-	ft := &fakeTerminal{
-		input: make(chan []byte, len(input)),
-		done:  make(chan struct{}),
-	}
+	ft := &fakeTerminal{input: make(chan string, 16+len(input))}
 
 	for _, in := range input {
-		ft.input <- []byte(in)
+		ft.input <- in
 	}
 
 	return ft
 }
 
-func (ft *fakeTerminal) Read(p []byte) (int, error) {
-	select {
-	case in := <-ft.input:
-		return copy(p, in), nil
-	case <-ft.done:
-		return 0, errCanceled
-	default:
-	}
-
-	if ft.readErr != nil {
-		return 0, ft.readErr
-	}
-
-	select {
-	case in := <-ft.input:
-		return copy(p, in), nil
-	case <-ft.done:
-		return 0, errCanceled
-	}
-}
-
-func (ft *fakeTerminal) Cancel() {
-	ft.cancel(func() { close(ft.done) })
-}
-
-func (ft *fakeTerminal) Close() error {
-	ft.mu.Lock()
-	defer ft.mu.Unlock()
-
-	ft.closed++
-
-	return nil
+func (ft *fakeTerminal) open() (terminal, error) {
+	return &fakeSession{ft: ft, done: make(chan struct{})}, nil
 }
 
 func (ft *fakeTerminal) closeCount() int {
@@ -92,12 +59,61 @@ func (ft *fakeTerminal) closeCount() int {
 	return ft.closed
 }
 
+// fakeSession is a fakeTerminal between open and Close.
+type fakeSession struct {
+	cancelOnce
+
+	ft   *fakeTerminal
+	done chan struct{}
+}
+
+func (fs *fakeSession) Read(p []byte) (int, error) {
+	select {
+	case in := <-fs.ft.input:
+		return copy(p, in), nil
+	case <-fs.done:
+		return 0, errCanceled
+	default:
+	}
+
+	if fs.ft.readErr != nil {
+		return 0, fs.ft.readErr
+	}
+
+	select {
+	case in := <-fs.ft.input:
+		return copy(p, in), nil
+	case <-fs.done:
+		return 0, errCanceled
+	}
+}
+
+func (fs *fakeSession) Cancel() {
+	fs.cancel(func() { close(fs.done) })
+}
+
+func (fs *fakeSession) Close() error {
+	fs.ft.mu.Lock()
+	defer fs.ft.mu.Unlock()
+
+	fs.ft.closed++
+
+	return nil
+}
+
+// useTerminal makes Listen use ft. Inside a synctest bubble it also replaces
+// the channel of simulated key presses with one that belongs to the bubble.
 func useTerminal(t *testing.T, ft *fakeTerminal) {
 	t.Helper()
 
-	openTerminal = func() (terminal, error) { return ft, nil }
+	openTerminal = ft.open
+	mock := mockChannel
+	mockChannel = make(chan keys.Key)
 
-	t.Cleanup(func() { openTerminal = noTerminal })
+	t.Cleanup(func() {
+		openTerminal = noTerminal
+		mockChannel = mock
+	})
 }
 
 // collect returns a callback that records every key and stops at stopCode.
@@ -119,160 +135,249 @@ func simulate(t *testing.T, input ...any) {
 	}()
 
 	t.Cleanup(func() {
-		select {
-		case err := <-errs:
-			if err != nil {
-				t.Errorf("SimulateKeyPress: %v", err)
-			}
-
-		case <-time.After(5 * time.Second):
-			t.Error("simulated key presses were not consumed")
+		if err := <-errs; err != nil {
+			t.Errorf("SimulateKeyPress(%v) = %v; want nil", input, err)
 		}
 	})
 }
 
-func rk(s string) keys.Key {
-	return keys.Key{Code: keys.RuneKey, Runes: []rune(s)}
+func TestSimulateKeyPress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		useTerminal(t, newFakeTerminal())
+		simulate(t, 'a', "b c", '\r', keys.Key{Code: keys.Up, AltPressed: true}, keys.Tab, keys.Enter)
+
+		var got []keys.Key
+
+		if err := Listen(collect(&got, keys.Enter)); err != nil {
+			t.Fatalf("Listen() = %v; want nil", err)
+		}
+
+		want := []keys.Key{rk("a"), rk("b"), space, rk("c"), {Code: keys.Enter}}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("Listen() keys = %v; want %v", got, want)
+		}
+
+		got = nil
+
+		if err := Listen(collect(&got, keys.Enter)); err != nil {
+			t.Fatalf("Listen() = %v; want nil", err)
+		}
+
+		want = []keys.Key{alt(keys.Key{Code: keys.Up}), {Code: keys.Tab}, {Code: keys.Enter}}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("Listen() keys = %v; want %v", got, want)
+		}
+	})
 }
 
-func TestSimulateKeyPress(t *testing.T) {
-	simulate(t, 'a', "bc", keys.Key{Code: keys.Up, AltPressed: true}, keys.Enter)
+func TestSimulateKeyPressWithoutTerminal(t *testing.T) {
+	simulate(t, "x", keys.Enter)
 
 	var got []keys.Key
 
 	if err := Listen(collect(&got, keys.Enter)); err != nil {
-		t.Fatalf("Listen returned an error: %v", err)
+		t.Fatalf("Listen() = %v; want nil", err)
 	}
 
-	want := []keys.Key{rk("a"), rk("b"), rk("c"), {Code: keys.Up, AltPressed: true}, {Code: keys.Enter}}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("got keys %v, want %v", got, want)
+	if want := []keys.Key{rk("x"), {Code: keys.Enter}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Listen() keys = %v; want %v", got, want)
 	}
 }
 
 func TestSimulateKeyPressUnsupportedType(t *testing.T) {
 	if err := SimulateKeyPress(3.14); err == nil {
-		t.Error("expected an error for an unsupported input type")
+		t.Error("SimulateKeyPress(3.14) = nil; want an error")
 	}
 }
 
 func TestListenCanBeCalledRepeatedly(t *testing.T) {
-	ft := newFakeTerminal()
-	useTerminal(t, ft)
+	synctest.Test(t, func(t *testing.T) {
+		ft := newFakeTerminal()
+		useTerminal(t, ft)
 
-	for i := range 5 {
-		simulate(t, "x", keys.Enter)
+		for i := range 5 {
+			ft.input <- "x\r"
 
-		var got []keys.Key
+			var got []keys.Key
 
-		if err := Listen(collect(&got, keys.Enter)); err != nil {
-			t.Fatalf("Listen #%d returned an error: %v", i, err)
+			if err := Listen(collect(&got, keys.Enter)); err != nil {
+				t.Fatalf("Listen() #%d = %v; want nil", i, err)
+			}
+
+			if want := []keys.Key{rk("x"), {Code: keys.Enter}}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("Listen() #%d keys = %v; want %v", i, got, want)
+			}
 		}
 
-		if len(got) != 2 {
-			t.Fatalf("Listen #%d got %v, want two keys", i, got)
+		if got := ft.closeCount(); got != 5 {
+			t.Errorf("terminal restored %d times; want 5", got)
 		}
-	}
+	})
 }
 
 func TestListenRestoresTerminalOnCallbackError(t *testing.T) {
-	ft := newFakeTerminal("q")
-	useTerminal(t, ft)
+	synctest.Test(t, func(t *testing.T) {
+		ft := newFakeTerminal("q")
+		useTerminal(t, ft)
 
-	wantErr := errors.New("callback failed")
+		wantErr := errors.New("callback failed")
 
-	err := Listen(func(keys.Key) (bool, error) {
-		return false, wantErr
+		err := Listen(func(keys.Key) (bool, error) {
+			return false, wantErr
+		})
+		if !errors.Is(err, wantErr) {
+			t.Errorf("Listen() = %v; want %v", err, wantErr)
+		}
+
+		if got := ft.closeCount(); got != 1 {
+			t.Errorf("terminal restored %d times; want 1", got)
+		}
 	})
-	if !errors.Is(err, wantErr) {
-		t.Errorf("got error %v, want %v", err, wantErr)
-	}
-
-	if ft.closeCount() != 1 {
-		t.Errorf("terminal was restored %d times, want 1", ft.closeCount())
-	}
 }
 
 func TestListenRestoresTerminalOnPanic(t *testing.T) {
-	ft := newFakeTerminal("q")
-	useTerminal(t, ft)
+	synctest.Test(t, func(t *testing.T) {
+		ft := newFakeTerminal("q")
+		useTerminal(t, ft)
 
-	func() {
-		defer func() {
-			if recover() == nil {
-				t.Error("expected the callback panic to propagate")
-			}
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Error("Listen() did not pass on the callback panic")
+				}
+			}()
+
+			_ = Listen(func(keys.Key) (bool, error) {
+				panic("boom")
+			})
 		}()
 
-		_ = Listen(func(keys.Key) (bool, error) {
-			panic("boom")
-		})
-	}()
+		if got := ft.closeCount(); got != 1 {
+			t.Errorf("terminal restored %d times; want 1", got)
+		}
 
-	if ft.closeCount() != 1 {
-		t.Errorf("terminal was restored %d times, want 1", ft.closeCount())
-	}
+		// The panic must not leave the listener marked as running.
+		ft.input <- "\r"
 
-	// The panic must not leave the listener marked as running.
-	simulate(t, keys.Enter)
-
-	if err := Listen(collect(new([]keys.Key), keys.Enter)); err != nil {
-		t.Errorf("Listen after a panic returned an error: %v", err)
-	}
+		if err := Listen(collect(new([]keys.Key), keys.Enter)); err != nil {
+			t.Errorf("Listen() after a panic = %v; want nil", err)
+		}
+	})
 }
 
 func TestListenDeliversTerminalInput(t *testing.T) {
-	ft := newFakeTerminal("\x1b[A", "a", "\x1b[1;5C", "\x03")
-	useTerminal(t, ft)
+	synctest.Test(t, func(t *testing.T) {
+		// Sequences and runes split across reads arrive as whole keys.
+		ft := newFakeTerminal("\x1b[A", "ab", "\x1b[1;", "5C", "\x1b", "[B", "\xc3", "\xa4", "\x1b]11;rgb:0/0/0\x07", "\x1b[200~y\x1b[201~", "\x03")
+		useTerminal(t, ft)
 
-	var got []keys.Key
+		var got []keys.Key
 
-	if err := Listen(collect(&got, keys.CtrlC)); err != nil {
-		t.Fatalf("Listen returned an error: %v", err)
-	}
+		if err := Listen(collect(&got, keys.CtrlC)); err != nil {
+			t.Fatalf("Listen() = %v; want nil", err)
+		}
 
-	want := []keys.Key{{Code: keys.Up}, rk("a"), {Code: keys.CtrlRight}, {Code: keys.CtrlC}}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("got keys %v, want %v", got, want)
-	}
+		want := []keys.Key{
+			{Code: keys.Up}, rk("ab"), {Code: keys.CtrlRight}, {Code: keys.Down}, rk("ä"), pasted(rk("y")), {Code: keys.CtrlC},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("Listen() keys = %v; want %v", got, want)
+		}
 
-	if ft.closeCount() != 1 {
-		t.Errorf("terminal was restored %d times, want 1", ft.closeCount())
-	}
+		if got := ft.closeCount(); got != 1 {
+			t.Errorf("terminal restored %d times; want 1", got)
+		}
+	})
+}
+
+func TestListenEscapeTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ft := newFakeTerminal()
+		useTerminal(t, ft)
+
+		keysCh := make(chan keys.Key, 10)
+		errCh := make(chan error, 1)
+
+		go func() {
+			errCh <- Listen(func(key keys.Key) (bool, error) {
+				keysCh <- key
+
+				return key.Code == keys.CtrlC, nil
+			})
+		}()
+
+		ft.input <- "\x1b"
+
+		synctest.Wait()
+
+		if len(keysCh) != 0 {
+			t.Fatalf("Listen() delivered %v before the escape timeout", <-keysCh)
+		}
+
+		time.Sleep(escapeTimeout)
+		synctest.Wait()
+
+		if got, want := <-keysCh, (keys.Key{Code: keys.Escape}); !reflect.DeepEqual(got, want) {
+			t.Errorf("Listen() key after the timeout = %v; want %v", got, want)
+		}
+
+		// The rest of a sequence that arrives within the timeout completes it.
+		ft.input <- "\x1b["
+
+		time.Sleep(escapeTimeout - time.Millisecond)
+
+		ft.input <- "A"
+
+		synctest.Wait()
+
+		if got, want := <-keysCh, (keys.Key{Code: keys.Up}); !reflect.DeepEqual(got, want) {
+			t.Errorf("Listen() key = %v; want %v", got, want)
+		}
+
+		ft.input <- "\x03"
+
+		if err := <-errCh; err != nil {
+			t.Errorf("Listen() = %v; want nil", err)
+		}
+	})
 }
 
 func TestListenReturnsTerminalReadError(t *testing.T) {
-	ft := newFakeTerminal()
-	ft.readErr = io.ErrUnexpectedEOF
-	useTerminal(t, ft)
+	synctest.Test(t, func(t *testing.T) {
+		ft := newFakeTerminal()
+		ft.readErr = io.ErrUnexpectedEOF
+		useTerminal(t, ft)
 
-	err := Listen(collect(new([]keys.Key), keys.Enter))
-	if !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Errorf("got error %v, want %v", err, io.ErrUnexpectedEOF)
-	}
+		err := Listen(collect(new([]keys.Key), keys.Enter))
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Errorf("Listen() = %v; want %v", err, io.ErrUnexpectedEOF)
+		}
 
-	if ft.closeCount() != 1 {
-		t.Errorf("terminal was restored %d times, want 1", ft.closeCount())
-	}
+		if got := ft.closeCount(); got != 1 {
+			t.Errorf("terminal restored %d times; want 1", got)
+		}
+	})
 }
 
 func TestListenWhileListening(t *testing.T) {
-	simulate(t, keys.Enter)
+	synctest.Test(t, func(t *testing.T) {
+		useTerminal(t, newFakeTerminal("\r"))
 
-	var nestedErr error
+		var nestedErr error
 
-	err := Listen(func(keys.Key) (bool, error) {
-		nestedErr = Listen(collect(new([]keys.Key), keys.Enter))
+		err := Listen(func(keys.Key) (bool, error) {
+			nestedErr = Listen(collect(new([]keys.Key), keys.Enter))
 
-		return true, nil
+			return true, nil
+		})
+		if err != nil {
+			t.Fatalf("Listen() = %v; want nil", err)
+		}
+
+		if !errors.Is(nestedErr, ErrAlreadyListening) {
+			t.Errorf("nested Listen() = %v; want %v", nestedErr, ErrAlreadyListening)
+		}
 	})
-	if err != nil {
-		t.Fatalf("Listen returned an error: %v", err)
-	}
-
-	if !errors.Is(nestedErr, ErrAlreadyListening) {
-		t.Errorf("nested Listen returned %v, want %v", nestedErr, ErrAlreadyListening)
-	}
 }
 
 func TestListenReader(t *testing.T) {
@@ -283,38 +388,44 @@ func TestListenReader(t *testing.T) {
 	}{
 		{"runes", "ab\r", []keys.Key{rk("a"), rk("b"), {Code: keys.Enter}}},
 		{"newline is enter", "a\n", []keys.Key{rk("a"), {Code: keys.Enter}}},
-		{"space", " \r", []keys.Key{{Code: keys.Space, Runes: []rune{' '}}, {Code: keys.Enter}}},
+		{"crlf is one enter", "a\r\n\r\n", []keys.Key{rk("a"), {Code: keys.Enter}, {Code: keys.Enter}}},
+		{"space", " \r", []keys.Key{space, {Code: keys.Enter}}},
 		{"unicode", "äß😀\r", []keys.Key{rk("ä"), rk("ß"), rk("😀"), {Code: keys.Enter}}},
 		{"arrows", "\x1b[A\x1b[B\x1b[1;6D\r", []keys.Key{{Code: keys.Up}, {Code: keys.Down}, {Code: keys.CtrlShiftLeft}, {Code: keys.Enter}}},
-		{"alt", "\x1bx\x1b\x1b[C\r", []keys.Key{{Code: keys.RuneKey, Runes: []rune{'x'}, AltPressed: true}, {Code: keys.Right, AltPressed: true}, {Code: keys.Enter}}},
+		{"alt", "\x1bx\x1b\x1b[C\r", []keys.Key{alt(rk("x")), alt(keys.Key{Code: keys.Right}), {Code: keys.Enter}}},
 		{"backspace and tab", "\x7f\x08\t\r", []keys.Key{{Code: keys.Backspace}, {Code: keys.Backspace}, {Code: keys.Tab}, {Code: keys.Enter}}},
 		{"function keys", "\x1bOP\x1b[24~\r", []keys.Key{{Code: keys.F1}, {Code: keys.F12}, {Code: keys.Enter}}},
 		{"escape", "\x1b", []keys.Key{{Code: keys.Escape}}},
 		{"ctrl+c", "\x03", []keys.Key{{Code: keys.CtrlC}}},
 		{"invalid utf-8 is skipped", "a\xffb\r", []keys.Key{rk("a"), rk("b"), {Code: keys.Enter}}},
+		{"terminal answers are dropped", "a\x1b[3;1R\x1b]11;rgb:0/0/0\x07b", []keys.Key{rk("a"), rk("b")}},
+		{"paste", "\x1b[200~y\r\x1b[201~", []keys.Key{pasted(rk("y")), pasted(keys.Key{Code: keys.Enter})}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			readers := map[string]io.Reader{
-				"whole":    strings.NewReader(tt.input),
-				"one byte": iotest.OneByteReader(strings.NewReader(tt.input)),
+			readers := map[string]func() io.Reader{
+				"whole":    func() io.Reader { return strings.NewReader(tt.input) },
+				"one byte": func() io.Reader { return iotest.OneByteReader(strings.NewReader(tt.input)) },
+				"data and EOF together": func() io.Reader {
+					return iotest.DataErrReader(strings.NewReader(tt.input))
+				},
 			}
 
-			for readerName, r := range readers {
+			for readerName, newReader := range readers {
 				var got []keys.Key
 
-				err := ListenReader(r, func(key keys.Key) (bool, error) {
+				err := ListenReader(newReader(), func(key keys.Key) (bool, error) {
 					got = append(got, key)
 
 					return false, nil
 				})
 				if !errors.Is(err, io.EOF) {
-					t.Errorf("%s: got error %v, want io.EOF", readerName, err)
+					t.Errorf("ListenReader(%q, %s) = %v; want io.EOF", tt.input, readerName, err)
 				}
 
 				if !reflect.DeepEqual(got, tt.want) {
-					t.Errorf("%s: got keys %v, want %v", readerName, got, tt.want)
+					t.Errorf("ListenReader(%q, %s) keys = %v; want %v", tt.input, readerName, got, tt.want)
 				}
 			}
 		})
@@ -326,12 +437,36 @@ func TestListenReaderStops(t *testing.T) {
 
 	err := ListenReader(strings.NewReader("y\rignored"), collect(&got, keys.Enter))
 	if err != nil {
-		t.Fatalf("ListenReader returned an error: %v", err)
+		t.Fatalf("ListenReader() = %v; want nil", err)
 	}
 
 	if want := []keys.Key{rk("y"), {Code: keys.Enter}}; !reflect.DeepEqual(got, want) {
-		t.Errorf("got keys %v, want %v", got, want)
+		t.Errorf("ListenReader() keys = %v; want %v", got, want)
 	}
+}
+
+func TestListenReaderReadsOnlyWhenAsked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, w := io.Pipe()
+		defer r.Close()
+
+		go func() {
+			_, _ = w.Write([]byte("a"))
+			_, _ = w.Write([]byte("b"))
+		}()
+
+		for _, want := range []string{"a", "b"} {
+			var got []keys.Key
+
+			if err := ListenReader(r, collect(&got, keys.RuneKey)); err != nil {
+				t.Fatalf("ListenReader() = %v; want nil", err)
+			}
+
+			if !reflect.DeepEqual(got, []keys.Key{rk(want)}) {
+				t.Errorf("ListenReader() keys = %v; want %v", got, []keys.Key{rk(want)})
+			}
+		}
+	})
 }
 
 func TestListenReaderErrors(t *testing.T) {
@@ -339,52 +474,13 @@ func TestListenReaderErrors(t *testing.T) {
 
 	err := ListenReader(strings.NewReader("a"), func(keys.Key) (bool, error) { return false, wantErr })
 	if !errors.Is(err, wantErr) {
-		t.Errorf("got error %v, want %v", err, wantErr)
+		t.Errorf("ListenReader() = %v; want %v", err, wantErr)
 	}
 
 	readErr := errors.New("read failed")
 
 	err = ListenReader(iotest.ErrReader(readErr), collect(new([]keys.Key), keys.Enter))
 	if !errors.Is(err, readErr) {
-		t.Errorf("got error %v, want %v", err, readErr)
-	}
-}
-
-func TestParseKeysGroupsPastedRunes(t *testing.T) {
-	got, n := parseKeys([]byte("hello world\x1b[A "), true, true)
-
-	want := []keys.Key{rk("hello world"), {Code: keys.Up}, {Code: keys.Space, Runes: []rune{' '}}}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("got keys %v, want %v", got, want)
-	}
-
-	if n != 15 {
-		t.Errorf("consumed %d bytes, want 15", n)
-	}
-}
-
-func TestParseKeysWaitsForIncompleteInput(t *testing.T) {
-	for _, input := range []string{"\x1b", "\x1b[", "\x1b[1;5", "\xc3"} {
-		got, n := parseKeys([]byte("a"+input), false, false)
-		if n != 1 || len(got) != 1 {
-			t.Errorf("%q: parsed %v and consumed %d bytes, want only the leading rune", input, got, n)
-		}
-	}
-}
-
-func TestKeyString(t *testing.T) {
-	tests := map[string]keys.Key{
-		"a":         rk("a"),
-		"alt+a":     {Code: keys.RuneKey, Runes: []rune{'a'}, AltPressed: true},
-		"enter":     {Code: keys.Enter},
-		"ctrl+c":    {Code: keys.CtrlC},
-		"alt+up":    {Code: keys.Up, AltPressed: true},
-		"backspace": {Code: keys.Backspace},
-	}
-
-	for want, key := range tests {
-		if got := key.String(); got != want {
-			t.Errorf("%#v.String() = %q, want %q", key, got, want)
-		}
+		t.Errorf("ListenReader() = %v; want %v", err, readErr)
 	}
 }

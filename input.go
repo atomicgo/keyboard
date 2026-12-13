@@ -1,6 +1,7 @@
 package keyboard
 
 import (
+	"bytes"
 	"encoding/hex"
 	"unicode/utf8"
 
@@ -69,15 +70,18 @@ var sequences = map[string]keys.Key{
 	"\x1b[3~":     {Code: keys.Delete},
 	"\x1b[3;3~":   {Code: keys.Delete, AltPressed: true},
 	"\x1b[1~":     {Code: keys.Home},
-	"\x1b[1;3H~":  {Code: keys.Home, AltPressed: true},
+	"\x1b[1;3H":   {Code: keys.Home, AltPressed: true},
 	"\x1b[4~":     {Code: keys.End},
-	"\x1b[1;3F~":  {Code: keys.End, AltPressed: true},
+	"\x1b[1;3F":   {Code: keys.End, AltPressed: true},
 	"\x1b[5~":     {Code: keys.PgUp},
 	"\x1b[5;3~":   {Code: keys.PgUp, AltPressed: true},
 	"\x1b[6~":     {Code: keys.PgDown},
 	"\x1b[6;3~":   {Code: keys.PgDown, AltPressed: true},
 	"\x1b[7~":     {Code: keys.Home},
 	"\x1b[8~":     {Code: keys.End},
+	"\x1bOH":      {Code: keys.Home},
+	"\x1bOF":      {Code: keys.End},
+	"\x1b[P":      {Code: keys.Delete}, // st outside of application keypad mode
 	"\x1b\x1b[3~": {Code: keys.Delete, AltPressed: true},
 	"\x1b\x1b[5~": {Code: keys.PgUp, AltPressed: true},
 	"\x1b\x1b[6~": {Code: keys.PgDown, AltPressed: true},
@@ -198,65 +202,114 @@ func buildSequenceTables() (map[string]keys.Key, map[string]bool, int) {
 	return all, prefixes, longest
 }
 
-// parseKeys splits raw input into key presses.
-//
-// Escape sequences and control characters always become keys of their own. If
-// groupRunes is true, consecutive printable runes are combined into a single
-// RuneKey, which is how pasted text arrives from a terminal. Otherwise every rune
-// becomes its own key.
-//
-// If atEOF is false and the input ends in the middle of an escape sequence or a
-// UTF-8 encoded rune, parsing stops before it. The returned count tells how many
-// bytes were consumed; the rest has to be passed again together with more input.
-// Bytes that are not valid UTF-8 are skipped.
-func parseKeys(input []byte, atEOF, groupRunes bool) ([]keys.Key, int) {
-	var (
-		parsed []keys.Key
-		group  []rune
-		pos    int
-	)
+var (
+	pasteStart = []byte("\x1b[200~")
+	pasteEnd   = []byte("\x1b[201~")
+)
 
-	flush := func() {
-		switch {
-		case len(group) == 0:
-			return
-		case len(group) == 1 && group[0] == ' ':
-			parsed = append(parsed, keys.Key{Code: keys.Space, Runes: group})
-		default:
-			parsed = append(parsed, keys.Key{Code: keys.RuneKey, Runes: group})
-		}
+// tokenKind says what a token at the start of the input is.
+type tokenKind int
 
-		group = nil
-	}
+const (
+	// tokenKey is a key press.
+	tokenKey tokenKind = iota
+	// tokenIgnored is input that is not a key press: a terminal answer such as
+	// a cursor position report, device attributes or an OSC color reply, an
+	// unknown escape sequence, or bytes that are not valid UTF-8.
+	tokenIgnored
+	// tokenPasteStart and tokenPasteEnd are the bracketed paste markers.
+	tokenPasteStart
+	tokenPasteEnd
+)
+
+// parser splits raw input into key presses. It carries the state that spans
+// reads, so input can be fed to it in chunks of any size.
+type parser struct {
+	// groupRunes combines consecutive printable runes into one RuneKey, which
+	// is how fast typing and pasted text arrive from a terminal. Otherwise every
+	// rune becomes its own key.
+	groupRunes bool
+	// lineInput delivers "\n" and "\r\n" as one keys.Enter each, as input from
+	// a file or a pipe uses them to end lines.
+	lineInput bool
+
+	inPaste    bool
+	lastWasCR  bool
+	keys       []keys.Key
+	group      []rune
+	groupPaste bool
+}
+
+// parse returns the key presses in input and the number of bytes it consumed.
+//
+// If atEOF is false and input ends in the middle of an escape sequence or a
+// UTF-8 encoded rune, parse stops before it, and the caller passes the rest
+// again together with more input. If atEOF is true, parse consumes all input
+// and treats a cut off sequence as the keys it starts with: a lone "\x1b" is
+// the Escape key.
+func (p *parser) parse(input []byte, atEOF bool) ([]keys.Key, int) {
+	p.keys = nil
+	pos := 0
 
 	for pos < len(input) {
-		rest := input[pos:]
+		if p.inPaste {
+			n := p.pasted(input[pos:], atEOF)
+			if n == 0 {
+				break
+			}
 
-		if key, n, ok := matchSequence(rest); ok {
-			flush()
-
-			parsed = append(parsed, key)
 			pos += n
 
 			continue
 		}
 
-		if !atEOF && (escapePrefixes[string(rest)] || !utf8.FullRune(rest)) {
+		key, kind, n := nextToken(input[pos:], atEOF)
+		if n == 0 {
 			break
 		}
 
-		if rest[0] == internal.KeyEscape && len(rest) > 1 {
-			// An escape followed by another key means the key was typed with alt held down.
-			if r, size := utf8.DecodeRune(rest[1:]); r != utf8.RuneError {
-				flush()
+		pos += n
 
-				key := runeKey(r)
-				key.AltPressed = true
-				parsed = append(parsed, key)
-				pos += 1 + size
+		switch kind {
+		case tokenKey:
+			p.add(key)
+		case tokenPasteStart:
+			p.inPaste = true
+		case tokenIgnored, tokenPasteEnd:
+		}
+	}
 
-				continue
+	p.flush()
+
+	return p.keys, pos
+}
+
+// pasted consumes text inside a bracketed paste up to and including the end
+// marker. Every key it adds is flagged as pasted.
+func (p *parser) pasted(input []byte, atEOF bool) int {
+	text := input
+	end := bytes.Index(input, pasteEnd)
+
+	switch {
+	case end >= 0:
+		text = input[:end]
+	case !atEOF:
+		// Keep back a possible start of the end marker.
+		for i := max(0, len(input)-len(pasteEnd)+1); i < len(input); i++ {
+			if bytes.HasPrefix(pasteEnd, input[i:]) {
+				text = input[:i]
+
+				break
 			}
+		}
+	}
+
+	pos := 0
+
+	for pos < len(text) {
+		rest := text[pos:]
+		if !atEOF && end < 0 && !utf8.FullRune(rest) {
+			break
 		}
 
 		r, size := utf8.DecodeRune(rest)
@@ -267,23 +320,210 @@ func parseKeys(input []byte, atEOF, groupRunes bool) ([]keys.Key, int) {
 		}
 
 		key := runeKey(r)
-		if groupRunes && (key.Code == keys.RuneKey || key.Code == keys.Space) {
-			group = append(group, r)
-
-			continue
-		}
-
-		flush()
-
-		parsed = append(parsed, key)
+		key.Paste = true
+		p.add(key)
 	}
 
-	flush()
+	if end >= 0 && pos == len(text) {
+		p.inPaste = false
 
-	return parsed, pos
+		return pos + len(pasteEnd)
+	}
+
+	return pos
 }
 
-// matchSequence returns the key for the longest escape sequence at the start of input.
+// add appends a key to the result, grouping runes if the parser does that.
+func (p *parser) add(key keys.Key) {
+	if p.lineInput {
+		cr, lf := key.Code == keys.Enter, key.Code == keys.CtrlJ
+		if lf && p.lastWasCR {
+			p.lastWasCR = false
+
+			return
+		}
+
+		p.lastWasCR = cr
+
+		if lf {
+			key.Code = keys.Enter
+		}
+	}
+
+	groupable := (key.Code == keys.RuneKey || key.Code == keys.Space) && !key.AltPressed
+	if p.groupRunes && groupable {
+		if len(p.group) > 0 && p.groupPaste != key.Paste {
+			p.flush()
+		}
+
+		p.group = append(p.group, key.Runes...)
+		p.groupPaste = key.Paste
+
+		return
+	}
+
+	p.flush()
+	p.keys = append(p.keys, key)
+}
+
+// flush appends the grouped runes as one key.
+func (p *parser) flush() {
+	if len(p.group) == 0 {
+		return
+	}
+
+	key := keys.Key{Code: keys.RuneKey, Runes: p.group, Paste: p.groupPaste}
+	if len(p.group) == 1 && p.group[0] == ' ' {
+		key.Code = keys.Space
+	}
+
+	p.keys = append(p.keys, key)
+	p.group = nil
+}
+
+// nextToken parses the token at the start of input and returns its length. A
+// length of zero means that input ends in the middle of the token and atEOF is
+// false. If atEOF is true, the length is never zero for non-empty input.
+func nextToken(input []byte, atEOF bool) (keys.Key, tokenKind, int) {
+	if key, n, ok := matchSequence(input); ok {
+		return key, tokenKey, n
+	}
+
+	if !atEOF && escapePrefixes[string(input)] {
+		return keys.Key{}, tokenKey, 0
+	}
+
+	if input[0] != internal.KeyEscape {
+		return decodeRune(input, atEOF)
+	}
+
+	if len(input) == 1 {
+		if !atEOF {
+			return keys.Key{}, tokenKey, 0
+		}
+
+		return keys.Key{Code: keys.Escape}, tokenKey, 1
+	}
+
+	switch input[1] {
+	case '[':
+		return controlSequence(input, atEOF)
+	case ']', 'P', 'X', '^', '_':
+		return controlString(input, atEOF)
+	case internal.KeyEscape:
+		if len(input) > 2 && (input[2] == '[' || input[2] == 'O') {
+			// Escape followed by an escape sequence is the key typed with alt.
+			key, kind, n := nextToken(input[1:], atEOF)
+			if n == 0 {
+				return key, kind, 0
+			}
+
+			if kind == tokenKey {
+				key.AltPressed = true
+			}
+
+			return key, kind, n + 1
+		}
+	}
+
+	// An escape followed by another key means the key was typed with alt held down.
+	key, kind, n := decodeRune(input[1:], atEOF)
+	if n == 0 {
+		return key, kind, 0
+	}
+
+	if kind != tokenKey {
+		return keys.Key{Code: keys.Escape}, tokenKey, 1
+	}
+
+	key.AltPressed = true
+
+	return key, tokenKey, n + 1
+}
+
+// decodeRune parses the UTF-8 encoded rune at the start of input.
+func decodeRune(input []byte, atEOF bool) (keys.Key, tokenKind, int) {
+	if !atEOF && !utf8.FullRune(input) {
+		return keys.Key{}, tokenKey, 0
+	}
+
+	r, size := utf8.DecodeRune(input)
+	if r == utf8.RuneError && size <= 1 {
+		return keys.Key{}, tokenIgnored, 1
+	}
+
+	return runeKey(r), tokenKey, size
+}
+
+// controlSequence parses a CSI sequence: "\x1b[", parameter bytes, intermediate
+// bytes and a final byte. Known sequences were matched before, so a complete
+// sequence here is a paste marker or something to ignore, such as a cursor
+// position report or a device attributes answer. Input that breaks the syntax
+// is alt+[ followed by the rest as typed keys.
+func controlSequence(input []byte, atEOF bool) (keys.Key, tokenKind, int) {
+	altBracket := keys.Key{Code: keys.RuneKey, Runes: []rune{'['}, AltPressed: true}
+	i := 2
+
+	for i < len(input) && input[i] >= 0x30 && input[i] <= 0x3f {
+		i++
+	}
+
+	for i < len(input) && input[i] >= 0x20 && input[i] <= 0x2f {
+		i++
+	}
+
+	switch {
+	case i == len(input) && !atEOF:
+		return keys.Key{}, tokenKey, 0
+	case i == len(input) || input[i] < 0x40 || input[i] > 0x7e:
+		return altBracket, tokenKey, 2
+	}
+
+	switch seq := input[:i+1]; {
+	case bytes.Equal(seq, pasteStart):
+		return keys.Key{}, tokenPasteStart, len(seq)
+	case bytes.Equal(seq, pasteEnd):
+		return keys.Key{}, tokenPasteEnd, len(seq)
+	default:
+		return keys.Key{}, tokenIgnored, len(seq)
+	}
+}
+
+// controlString parses an OSC, DCS, SOS, PM or APC string, which terminals use
+// to answer queries such as the OSC 11 background color. A string ends with BEL
+// or with ST ("\x1b\\"). An escape that does not start ST aborts the string. A
+// string that never ends is alt plus its introducer followed by the rest as
+// typed keys.
+func controlString(input []byte, atEOF bool) (keys.Key, tokenKind, int) {
+	altIntroducer := keys.Key{Code: keys.RuneKey, Runes: []rune{rune(input[1])}, AltPressed: true}
+
+	for i := 2; i < len(input); i++ {
+		switch input[i] {
+		case internal.KeyBELL:
+			return keys.Key{}, tokenIgnored, i + 1
+		case internal.KeyEscape:
+			switch {
+			case i+1 < len(input) && input[i+1] == '\\':
+				return keys.Key{}, tokenIgnored, i + 2
+			case i+1 == len(input) && !atEOF:
+				return keys.Key{}, tokenKey, 0
+			case i == 2:
+				return altIntroducer, tokenKey, 2
+			default:
+				return keys.Key{}, tokenIgnored, i
+			}
+		}
+	}
+
+	if !atEOF {
+		return keys.Key{}, tokenKey, 0
+	}
+
+	return altIntroducer, tokenKey, 2
+}
+
+// matchSequence returns the key for the longest known escape sequence at the
+// start of input.
 func matchSequence(input []byte) (keys.Key, int, bool) {
 	for n := min(len(input), maxSequenceLen); n >= 1; n-- {
 		if key, ok := escapeSequences[string(input[:n])]; ok {

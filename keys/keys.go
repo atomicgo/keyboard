@@ -8,6 +8,13 @@ type Key struct {
 	Code       KeyCode
 	Runes      []rune // Runes that the key produced. Most key pressed produce one single rune.
 	AltPressed bool   // True when alt is pressed while the key is typed.
+
+	// Paste is true when the key is part of text that the terminal delivered as
+	// a bracketed paste. It lets a program tell typed input from pasted input,
+	// for example to ignore a pasted "y" in a yes/no question. Terminals only
+	// mark pastes after the program turns on bracketed paste mode by writing
+	// "\x1b[?2004h"; "\x1b[?2004l" turns it off.
+	Paste bool
 }
 
 // String returns a string representation of the key.
@@ -51,6 +58,8 @@ func (k Key) String() (str string) {
 //	}
 type KeyCode int
 
+// String returns the name of the key code, such as "enter" or "ctrl+c", or an
+// empty string for an unknown code.
 func (k KeyCode) String() (str string) {
 	if s, ok := keyNames[k]; ok {
 		return s
