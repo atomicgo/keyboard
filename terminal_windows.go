@@ -5,6 +5,7 @@ package keyboard
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"unicode/utf16"
 	"unicode/utf8"
 	"unsafe"
@@ -54,6 +55,11 @@ func openSystemTerminal() (terminal, error) {
 		return nil, ErrNoTerminal
 	}
 
+	return openSystemConsole()
+}
+
+// openSystemConsole opens the console of the process, whatever stdin is.
+func openSystemConsole() (terminal, error) {
 	name, err := windows.UTF16PtrFromString("CONIN$")
 	if err != nil {
 		return nil, fmt.Errorf("keyboard: failed to open console input: %w", err)
@@ -110,7 +116,10 @@ func (t *windowsTerminal) Read(p []byte) (int, error) {
 			return 0, fmt.Errorf("keyboard: failed to wait for console input: %w", err)
 		}
 
-		if ready != windows.WAIT_OBJECT_0 {
+		// The wait reports the console handle when both handles are signaled,
+		// so a key press that arrives together with the cancellation must not
+		// be read: it stays in the buffer for the next terminal.
+		if ready != windows.WAIT_OBJECT_0 || t.canceled.Load() {
 			return 0, errCanceled
 		}
 
@@ -145,11 +154,8 @@ func (t *windowsTerminal) dropNonKeyRecords() (bool, error) {
 		return false, fmt.Errorf("keyboard: failed to peek console input: %w", err)
 	}
 
-	for _, record := range records[:count] {
-		if record.eventType == windows.KEY_EVENT && record.keyDown != 0 &&
-			(record.unicodeChar != 0 || !isModifierKey(record.virtualKeyCode)) {
-			return true, nil
-		}
+	if slices.ContainsFunc(records[:count], isInput) {
+		return true, nil
 	}
 
 	if count == 0 {
@@ -162,6 +168,20 @@ func (t *windowsTerminal) dropNonKeyRecords() (bool, error) {
 	}
 
 	return false, nil
+}
+
+// isInput reports whether ReadConsoleW returns input for a record.
+func isInput(record inputRecord) bool {
+	switch {
+	case record.eventType != windows.KEY_EVENT:
+		return false
+	case record.keyDown != 0:
+		return record.unicodeChar != 0 || !isModifierKey(record.virtualKeyCode)
+	default:
+		// A character typed as Alt plus its code on the numeric keypad arrives
+		// when Alt is released.
+		return record.virtualKeyCode == windows.VK_MENU && record.unicodeChar != 0
+	}
 }
 
 // consoleInput calls PeekConsoleInputW, ReadConsoleInputW or WriteConsoleInputW,

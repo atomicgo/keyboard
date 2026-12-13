@@ -3,9 +3,13 @@
 package keyboard
 
 import (
+	"context"
 	"errors"
+	"reflect"
 	"testing"
+	"time"
 
+	"atomicgo.dev/keyboard/keys"
 	"golang.org/x/sys/windows"
 )
 
@@ -145,5 +149,127 @@ func TestWindowsTerminalCancel(t *testing.T) {
 
 	if err := <-readErr; !errors.Is(err, errCanceled) {
 		t.Errorf("Read() after Cancel = %v; want %v", err, errCanceled)
+	}
+}
+
+// readWithin returns what the next Read of wt delivers, or fails the test if
+// Read still blocks after a second.
+func readWithin(t *testing.T, wt *windowsTerminal) (string, error) {
+	t.Helper()
+
+	type result struct {
+		data string
+		err  error
+	}
+
+	done := make(chan result, 1)
+
+	go func() {
+		buf := make([]byte, readBufferSize)
+		n, err := wt.Read(buf)
+
+		done <- result{string(buf[:n]), err}
+	}()
+
+	select {
+	case r := <-done:
+		return r.data, r.err
+	case <-time.After(time.Second):
+		wt.Cancel()
+		<-done
+		t.Fatal("Read() still blocks after a second")
+
+		return "", nil
+	}
+}
+
+func TestWindowsTerminalReadsCharacterOnKeyUp(t *testing.T) {
+	wt := openConsole(t)
+
+	// A character typed as Alt plus its code on the numeric keypad arrives
+	// when Alt is released. The key up records of other keys repeat the
+	// character of their key down record and are no input.
+	writeRecords(t, wt,
+		keyRecord(true, windows.VK_MENU, 0),
+		keyRecord(false, windows.VK_MENU, 'é'),
+		keyRecord(false, 'A', 'a'),
+	)
+
+	if got, err := readWithin(t, wt); err != nil || got != "é" {
+		t.Errorf("Read() = %q, %v; want %q, nil", got, err, "é")
+	}
+
+	writeRecords(t, wt, keyRecord(true, 'B', 'b'))
+
+	if got, err := readWithin(t, wt); err != nil || got != "b" {
+		t.Errorf("Read() = %q, %v; want %q, nil", got, err, "b")
+	}
+}
+
+func TestWindowsTerminalCancelLeavesInput(t *testing.T) {
+	wt := openConsole(t)
+
+	// A key press that is in the buffer when the terminal is canceled stays
+	// there for the next terminal.
+	writeRecords(t, wt, keyRecord(true, 'A', 'a'))
+	wt.Cancel()
+
+	if got, err := readWithin(t, wt); !errors.Is(err, errCanceled) || got != "" {
+		t.Errorf("Read() after Cancel = %q, %v; want %q, %v", got, err, "", errCanceled)
+	}
+
+	var records [8]inputRecord
+
+	count, err := consoleInput(procPeekConsoleInputW, wt.handle, records[:])
+	if err != nil || count != 1 || records[0].unicodeChar != 'a' {
+		t.Errorf("console input after a canceled Read holds %d records, %v; want the key press", count, err)
+	}
+}
+
+func TestListenOnConsole(t *testing.T) {
+	probe := openConsole(t)
+
+	// Both answers are typed before the first listener starts.
+	enter := keyRecord(true, windows.VK_RETURN, '\r')
+	writeRecords(t, probe, keyRecord(true, 'Y', 'y'), enter, keyRecord(true, 'N', 'n'), enter)
+
+	openTerminal = openSystemConsole
+
+	t.Cleanup(func() { openTerminal = noTerminal })
+
+	var mode uint32
+	if err := windows.GetConsoleMode(probe.handle, &mode); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, want := range []string{"y", "n"} {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+
+		var got []keys.Key
+
+		err := ListenContext(ctx, collect(&got, keys.Enter))
+
+		cancel()
+
+		if err != nil {
+			t.Fatalf("ListenContext() = %v; want nil", err)
+		}
+
+		if !reflect.DeepEqual(got, []keys.Key{rk(want), {Code: keys.Enter}}) {
+			t.Errorf("ListenContext() keys = %v; want [%s enter]", got, want)
+		}
+
+		var after uint32
+		if err := windows.GetConsoleMode(probe.handle, &after); err != nil || after != mode {
+			t.Errorf("ListenContext() left the console mode at %#x, %v; want %#x", after, err, mode)
+		}
+	}
+
+	// A listener that is canceled while it waits returns and restores the mode.
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	if err := ListenContext(ctx, collect(new([]keys.Key), keys.Enter)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("ListenContext() = %v; want %v", err, context.DeadlineExceeded)
 	}
 }
