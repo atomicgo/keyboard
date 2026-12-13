@@ -38,8 +38,17 @@ func termios(t *testing.T, fd int) *unix.Termios {
 	return state
 }
 
-func sameMode(a, b *unix.Termios) bool {
-	return a.Iflag == b.Iflag && a.Oflag == b.Oflag && a.Lflag == b.Lflag && a.Cflag == b.Cflag
+// checkRestored fails the test if the terminal mode differs from before. The
+// PENDIN flag is ignored: BSD kernels set it whenever canonical mode is turned
+// back on.
+func checkRestored(t *testing.T, name string, before *unix.Termios, fd int) {
+	t.Helper()
+
+	after := termios(t, fd)
+	if after.Iflag != before.Iflag || after.Oflag != before.Oflag || after.Cflag != before.Cflag ||
+		after.Lflag&^unix.PENDIN != before.Lflag&^unix.PENDIN {
+		t.Errorf("%s left the terminal mode at %+v; want %+v", name, *after, *before)
+	}
 }
 
 func TestUnixTerminal(t *testing.T) {
@@ -87,9 +96,7 @@ func TestUnixTerminal(t *testing.T) {
 		t.Fatalf("Close() = %v; want nil", err)
 	}
 
-	if !sameMode(before, termios(t, tty)) {
-		t.Error("Close() did not restore the terminal mode")
-	}
+	checkRestored(t, "Close()", before, tty)
 
 	if !term.IsTerminal(tty) {
 		t.Error("Close() closed a file descriptor it does not own")
@@ -150,9 +157,7 @@ func TestListenContextPseudoTerminal(t *testing.T) {
 		t.Errorf("Listen() keys = %v; want %v", got, want)
 	}
 
-	if !sameMode(before, termios(t, tty)) {
-		t.Error("Listen() did not restore the terminal mode")
-	}
+	checkRestored(t, "Listen()", before, tty)
 
 	// Cancel the context while the reader waits for input that never comes.
 	ctx, cancel := context.WithCancel(t.Context())
@@ -171,7 +176,5 @@ func TestListenContextPseudoTerminal(t *testing.T) {
 		t.Errorf("ListenContext() returned with %d reads still blocked", n)
 	}
 
-	if !sameMode(before, termios(t, tty)) {
-		t.Error("ListenContext() did not restore the terminal mode")
-	}
+	checkRestored(t, "ListenContext()", before, tty)
 }
